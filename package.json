@@ -8,17 +8,25 @@
     "test:watch": "vitest",
     "pack": "node scripts/pack.mjs",
     "index": "tsx scripts/build-index.mjs",
-    "sync-sdk": "node scripts/sync-sdk.mjs"
+    "sync-sdk": "node scripts/sync-sdk.mjs",
+    "build": "node scripts/build.mjs",
+    "pretest": "node scripts/build.mjs"
   },
   "devDependencies": {
+    "@tailwindcss/node": "^4.3.3",
+    "@tailwindcss/oxide": "^4.3.3",
     "@testing-library/dom": "^10.4.2",
     "@testing-library/react": "^16.3.3",
+    "esbuild": "^0.28.2",
     "fflate": "^0.8.3",
     "jsdom": "^29.1.1",
+    "marked": "^18.1.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "tailwindcss": "^4.3.3",
     "tsx": "^4.23.15",
     "vite": "^7.3.7",
-    "vitest": "^4.1.12"
+    "vitest": "^4.1.12",
+    "zustand": "^5.0.16"
   }
 }

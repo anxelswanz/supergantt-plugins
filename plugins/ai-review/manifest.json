@@ -1,0 +1,17 @@
+{
+  "id": "ai-review",
+  "name": "AI 复盘",
+  "version": "1.0.0",
+  "author": "Ronghui",
+  "description": "Claude 读项目的排期、受阻、风险和记录，问你十道题，写成一份复盘文档：目标与结果、过程回顾、根因分析、SOP 与避坑清单，可下载成 Word",
+  "keywords": ["复盘", "AI", "Claude", "根因", "SOP", "总结", "review"],
+  "apiVersion": "1.6",
+  "views": [
+    {
+      "type": "ai-review.view",
+      "label": "AI 复盘",
+      "hint": "Claude 问十道题，写出根因分析和可沉淀的 SOP、避坑清单"
+    }
+  ],
+  "permissions": { "ai": true }
+}

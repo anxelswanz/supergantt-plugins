@@ -1,0 +1,7 @@
+/*
+ * 插件自己的 Tailwind：只出 src/ 里用到的工具类。
+ * theme(reference inline)：主题值直接内联成具体数，不往 :root 写变量 —— 写了会盖掉宿主的字体等设置。
+ * 颜色全用宿主的 CSS 变量（var(--surface) 这类），深浅主题跟着宿主走。
+ */
+@import "tailwindcss/theme.css" theme(reference inline);
+@import "tailwindcss/utilities.css";

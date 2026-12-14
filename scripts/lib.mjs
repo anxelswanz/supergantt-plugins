@@ -15,6 +15,7 @@ export const PLUGINS_DIR = fileURLToPath(new URL("../plugins/", import.meta.url)
  * 测试、插件运行时数据（data/）、隐藏文件。宿主那边还会再挡一次。
  *
  * 根上的 README.md 也不进：它进的是 index.json（市场详情页读那里）。
+ * 要编译的插件，源码 src/ 不进包：进包的是 build.mjs 打出来的 main.js 和 styles.css。
  * 只改说明不该让包的字节变 —— 包和 sha256 是跟着版本号走的
  */
 export function skip(name, depth = 1) {
@@ -22,7 +23,7 @@ export function skip(name, depth = 1) {
     name.startsWith(".") ||
     name === "data" ||
     /\.test\.[cm]?[jt]sx?$/.test(name) ||
-    (depth === 0 && name === "README.md")
+    (depth === 0 && (name === "README.md" || name === "src" || name === "tsconfig.json"))
   );
 }
 

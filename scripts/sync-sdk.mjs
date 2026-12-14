@@ -2,7 +2,7 @@
 //
 //   node scripts/sync-sdk.mjs [宿主仓库路径，默认 ../gantt]
 //
-// sdk/ 是宿主 src/plugins/{manifest,types}.ts 和 src/core/views.ts 的副本，
+// sdk/ 是宿主 src/plugins/{manifest,types,snapshot}.ts 和 src/core/views.ts 的副本，
 // 只改了一处 import 路径；外加从 gantt-core/src/feishu.rs 抽出来的
 // SNAPSHOT_FIELDS（feishu-sync 的比较字段必须和它一字不差）。
 // 不要手改 —— 改了下次同步就丢。
@@ -14,6 +14,7 @@ const host = resolve(process.argv[2] ?? new URL("../../gantt", import.meta.url).
 const files = [
   ["src/plugins/manifest.ts", "sdk/manifest.ts"],
   ["src/plugins/types.ts", "sdk/types.ts"],
+  ["src/plugins/snapshot.ts", "sdk/snapshot.ts"],
   ["src/core/views.ts", "sdk/views.ts"],
 ];
 for (const [from, to] of files) {
