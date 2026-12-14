@@ -333,3 +333,103 @@ describe("确认解决方案 → 关闭事项 → 飞书 → 撤回", () => {
     expect(within(dialog).getByText("这条事项还没分拣")).toBeTruthy();
   });
 });
+
+describe("画布：拖动、放大、上层事件", () => {
+  async function two() {
+    const env = setup();
+    await act(async () => {});
+    await act(async () => env.action.run(ITEM));
+    render(React.createElement(env.View));
+    key("Tab");
+    await type("图纸错");
+    key("Enter");
+    await type("加工偏差");
+    return env;
+  }
+  const card = (id: string) => document.querySelector(`[data-node="${id}"]`) as HTMLElement;
+  const at = (id: string) => ({ left: parseFloat(card(id).style.left), top: parseFloat(card(id).style.top) });
+  const drag = async (el: Element, dx: number, dy: number, opts = {}) => {
+    fireEvent.pointerDown(el, { button: 0, clientX: 100, clientY: 100, ...opts });
+    fireEvent.pointerMove(window, { clientX: 100 + dx, clientY: 100 + dy });
+    fireEvent.pointerUp(window, {});
+    await act(async () => new Promise((r) => setTimeout(r, 0)));
+  };
+  const saved = (files: Map<string, string>) => JSON.parse(files.get("trees.json")!).trees[0];
+
+  it("拖框移动、落盘；⌘Z 一步撤回；自动排列回到原样", async () => {
+    const { files } = await two();
+    const before = { n1: at("n1"), n2: at("n2") };
+    await drag(card("n2"), 90, 40);
+    expect(at("n2").left).toBeGreaterThan(before.n2.left);
+    expect(at("n2").top).toBeGreaterThan(before.n2.top);
+    expect(at("n1")).toEqual(before.n1);
+    await waitFor(() => expect(saved(files).nodes.n2.x).toBeTypeOf("number"), { timeout: 2000 });
+
+    key("z", { metaKey: true });
+    expect(at("n2")).toEqual(before.n2);
+
+    await drag(card("n2"), 90, 40);
+    fireEvent.click(screen.getByRole("button", { name: "自动排列" }));
+    expect(at("n2")).toEqual(before.n2);
+    expect(screen.queryByRole("button", { name: "自动排列" })).toBeNull();
+  });
+
+  it("按住 Shift 拖，下面整枝一起走", async () => {
+    await two();
+    const before = { n1: at("n1"), n2: at("n2"), n3: at("n3") };
+    await drag(card("n1"), 60, 0, { shiftKey: true });
+    const dx = at("n1").left - before.n1.left;
+    expect(dx).toBeGreaterThan(0);
+    expect(at("n2").left - before.n2.left).toBeCloseTo(dx, 0);
+    expect(at("n3").left - before.n3.left).toBeCloseTo(dx, 0);
+  });
+
+  it("拖右下角放大框，双击恢复", async () => {
+    await two();
+    const w0 = parseFloat(card("n2").style.width);
+    await drag(card("n2").querySelector(".ft-resize")!, 120, 0);
+    expect(parseFloat(card("n2").style.width)).toBeGreaterThan(w0);
+    fireEvent.doubleClick(card("n2").querySelector(".ft-resize")!);
+    expect(parseFloat(card("n2").style.width)).toBe(w0);
+  });
+
+  it("界面上没有门的术语；连线上的「任一即可」点一下变「需同时发生」", async () => {
+    await two();
+    expect(document.body.textContent).not.toMatch(/或门|与门|割集/);
+    const chip = () => document.querySelector('[data-logic="n1"]') as HTMLElement;
+    expect(chip().textContent).toBe("任一即可");
+    fireEvent.click(document.querySelector('[data-node="n2"]')!);
+    fireEvent.click(screen.getByRole("radio", { name: "已确认" }));
+    expect(screen.getByText(/因果链成立/)).toBeTruthy();
+    fireEvent.click(chip());
+    expect(chip().textContent).toBe("需同时发生");
+    expect(screen.queryByText(/因果链成立/)).toBeNull();
+  });
+
+  it("给顶事件加上层事件：事项仍认这棵树，能只删本层撤掉", async () => {
+    const { action, badge, files } = await two();
+    fireEvent.click(card("n1"));
+    fireEvent.click(screen.getByRole("button", { name: "＋ 上层事件" }));
+    await type("整批报废");
+    expect(card("n4").className).toContain("ft-node-top");
+    expect(card("n4").textContent).toContain("整批报废");
+    expect(card("n1").className).not.toContain("ft-node-top");
+    expect(action.label(ITEM)).toBe("打开故障树分析");
+    expect(badge.render(ITEM)?.text).toBe("故障树");
+    expect(screen.getByText(/这棵树从事项建起/)).toBeTruthy();
+    await waitFor(() => expect(saved(files).root).toBe("n4"), { timeout: 2000 });
+
+    fireEvent.click(screen.getByRole("button", { name: "只删本层" }));
+    expect(card("n4")).toBeNull();
+    expect(card("n1").className).toContain("ft-node-top");
+  });
+
+  it("⇧Tab 在中间插一层上层事件", async () => {
+    const { files } = await two();
+    fireEvent.click(card("n2"));
+    key("Tab", { shiftKey: true });
+    await type("资料问题");
+    await waitFor(() => expect(saved(files).nodes.n4?.children).toEqual(["n2"]), { timeout: 2000 });
+    expect(saved(files).nodes.n1.children).toEqual(["n4", "n3"]);
+  });
+});

@@ -210,10 +210,32 @@
   overflow: visible;
   pointer-events: none;
 }
-.ft-gate-text {
-  font-family: var(--ft-mono);
-  font-size: 9px;
+
+/* 下层原因是「任一即可」还是「需同时发生」：挂在上层框底下的连线上 */
+.ft-logic {
+  position: absolute;
+  transform: translateX(-50%);
+  padding: 1px 8px;
+  border: 1px solid var(--rule);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-dim);
+  font-size: 9.5px;
+  line-height: 14px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ft-logic:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.ft-logic-and {
+  border-color: var(--ft-amber);
+  color: var(--ft-amber);
   font-weight: 700;
+}
+.ft-logic.ft-faded {
+  opacity: 0.3;
 }
 
 /* ---------------- 事件框 ---------------- */
@@ -228,7 +250,10 @@
   border: 1px solid color-mix(in srgb, var(--text-dim) 45%, transparent);
   border-radius: 4px;
   background: var(--surface);
-  cursor: pointer;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
   box-shadow: 0 1px 0 var(--rule);
   transition: border-color 0.15s, box-shadow 0.15s, opacity 0.2s;
   animation: ft-in 0.22s cubic-bezier(0.22, 1, 0.36, 1);
@@ -332,6 +357,7 @@
 
 .ft-node-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 5px;
   min-width: 0;
@@ -362,14 +388,14 @@
   opacity: 0.85;
 }
 .ft-node-label {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
   font-size: 12px;
   line-height: 1.35;
   color: var(--text);
-  word-break: break-word;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ft-node-later {
+  color: var(--text-dim);
 }
 .ft-node-top .ft-node-label {
   font-weight: 600;
@@ -380,18 +406,51 @@
   opacity: 0.8;
 }
 .ft-node-edit {
-  flex: 1;
+  flex-shrink: 0;
   width: 100%;
   min-height: 0;
   padding: 0;
   border: 0;
   outline: none;
   resize: none;
+  overflow: hidden;
+  user-select: text;
+  -webkit-user-select: text;
   background: transparent;
   color: var(--text);
   font: inherit;
   font-size: 12px;
   line-height: 1.35;
+}
+
+/* 右下角的缩放手柄 */
+.ft-resize {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+  opacity: 0;
+  background: linear-gradient(
+    135deg,
+    transparent 45%,
+    var(--text-dim) 45% 53%,
+    transparent 53% 68%,
+    var(--text-dim) 68% 76%,
+    transparent 76%
+  );
+}
+.ft-node:hover .ft-resize,
+.ft-node.ft-sel .ft-resize {
+  opacity: 0.7;
+}
+.ft-node.ft-sel {
+  z-index: 2;
+}
+.ft-dragging,
+.ft-dragging .ft-node {
+  cursor: grabbing;
 }
 
 /* 选中节点上方的小工具条 */
@@ -477,7 +536,7 @@
   position: absolute;
   left: 12px;
   bottom: 14px;
-  right: 220px;
+  right: 290px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -528,12 +587,6 @@
   color: var(--ft-amber);
 }
 .ft-kind-action {
-  color: var(--ft-act);
-}
-.ft-glyph {
-  flex-shrink: 0;
-}
-.ft-glyph-act {
   color: var(--ft-act);
 }
 .ft-pill {
@@ -881,31 +934,6 @@
 .ft-cut-confirmed .ft-cut-st {
   color: var(--ft-hot);
   font-weight: 700;
-}
-
-/* 图例 */
-.ft-legend {
-  gap: 6px;
-  margin-top: auto;
-  border-bottom: 0;
-  border-top: 1px solid var(--rule);
-  background: var(--surface-alt);
-  color: var(--text-dim);
-}
-.ft-sec + .ft-legend {
-  border-top: 0;
-}
-.ft-legend-row {
-  display: grid;
-  grid-template-columns: 20px 60px minmax(0, 1fr);
-  align-items: center;
-  gap: 6px;
-  font-size: 10.5px;
-  line-height: 1.4;
-}
-.ft-legend-row b {
-  color: var(--text);
-  font-weight: 600;
 }
 
 /* ---------------- 故障树列表 ---------------- */

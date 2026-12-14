@@ -138,14 +138,15 @@ describe("布局", () => {
 });
 
 describe("其他", () => {
-  it("大纲：门、符号、验证状态都写出来", () => {
+  it("大纲：任一 / 同时、验证状态都用白话写出来，不带门和符号", () => {
     let { t, old } = sample();
     t = updateNode(t, old, { status: "confirmed" });
     const text = outline(t);
-    expect(text.split("\n")[0]).toBe("顶事件：夹具尺寸不对  [或门]");
-    expect(text).toContain("├─ 图纸错  [与门]");
-    expect(text).toContain("○ 用了旧版图纸（已确认）");
-    expect(text).toContain("└─ ○ 加工偏差");
+    expect(text.split("\n")[0]).toBe("顶事件：夹具尺寸不对（任一即可）");
+    expect(text).toContain("├─ 图纸错（需同时发生）");
+    expect(text).toContain("├─ 用了旧版图纸（已确认）");
+    expect(text).toContain("└─ 加工偏差");
+    expect(text).not.toMatch(/或门|与门|[○◇]/);
   });
 
   it("事项按 noteId 认，分拣改类型也还是同一条", () => {
@@ -341,5 +342,131 @@ describe("根因 → 确认解决方案", () => {
     const w = M.withdrawSolution(c);
     expect(M.actionsUnder(w, "n2").map((a) => a.actionStatus)).toEqual(["todo", "doing", "ineffective"]);
     expect(w).not.toHaveProperty("confirmation");
+  });
+});
+
+describe("加上层事件", () => {
+  it("顶事件上面再加一层：新事件当顶事件，事项还挂在原事件上，推导照旧", () => {
+    let { t, machining } = sample();
+    t = updateNode(t, "n1", { itemRef: "note:3" });
+    t = updateNode(t, machining, { status: "confirmed" });
+    const r = M.addParent(t, "n1", { label: "整批报废" });
+    const x = r.tree;
+    expect(x.root).toBe(r.id);
+    expect(x.nodes[r.id as string]).toMatchObject({ kind: "top", children: ["n1"] });
+    expect(x.nodes.n1.kind).toBe("intermediate");
+    expect(M.sourceNode(x).id).toBe("n1");
+    expect(evaluate(x)[x.root]).toBe("confirmed");
+    expect(M.causeChain(x, machining)).toEqual(["整批报废", "夹具尺寸不对", "加工偏差"]);
+    // 再往上加一层，事项仍然认原来那个
+    expect(M.sourceNode(M.addParent(x, x.root).tree).id).toBe("n1");
+  });
+
+  it("中间事件上面插一层：接在原来的位置上，顺序不变；对策没有上层事件", () => {
+    const { t, drawing, machining } = sample();
+    const r = M.addParent(t, drawing, { label: "资料问题" });
+    expect(r.tree.nodes.n1.children).toEqual([r.id, machining]);
+    expect(r.tree.nodes[r.id as string]).toMatchObject({ kind: "intermediate", children: [drawing] });
+    const a = addChild(t, drawing, { label: "复核", role: "action" });
+    expect(M.addParent(a.tree, a.id as string).id).toBeNull();
+  });
+
+  it("只删本层是它的反操作；关联着事项的顶事件不能这样删", () => {
+    const { t, drawing } = sample();
+    const mid = M.addParent(t, drawing);
+    expect(M.removeLayer(mid.tree, mid.id as string).nodes).toEqual(t.nodes);
+    const top = M.addParent(t, "n1");
+    const back = M.removeLayer(top.tree, top.id as string);
+    expect(back.root).toBe("n1");
+    expect(back.nodes).toEqual(t.nodes);
+    const linked = updateNode(M.addChild(newTree({ id: "l", projectId: 1, ref: "note:1", now: "x" }), "n1").tree, "n1", {});
+    expect(M.canRemoveLayer(linked, "n1")).toBe(false);
+  });
+
+  it("只删本层：上层只有它一个原因时，「需同时发生」跟着接上去", () => {
+    let { t, drawing, old, unchecked, machining } = sample();
+    t = removeNode(t, machining);
+    const x = M.removeLayer(t, drawing);
+    expect(x.nodes.n1).toMatchObject({ gate: "and", children: [old, unchecked] });
+  });
+});
+
+describe("拖动、放大、自动排列", () => {
+  /** 任意两个框都不重叠 */
+  const overlaps = (pos: Record<string, { x: number; y: number; w: number; h: number }>) => {
+    const all = Object.values(pos);
+    return all.some((a, i) =>
+      all.slice(i + 1).some((b) => Math.abs(a.x - b.x) < (a.w + b.w) / 2 && a.y < b.y + b.h && a.y + a.h > b.y),
+    );
+  };
+
+  it("自动排列按实际宽高让位：框变大、字变多都不压别人", () => {
+    let { t, drawing, old } = sample();
+    t = updateNode(t, drawing, { w: 520 });
+    const { pos } = layoutTree(t, { [old]: 260 });
+    expect(pos[old].h).toBe(260);
+    expect(pos[drawing].w).toBe(520);
+    expect(overlaps(pos)).toBe(false);
+  });
+
+  it("拖过一次整棵树就固定：只挪拖的那个；自动排列能撤回原样", () => {
+    const { t, drawing, old, machining } = sample();
+    const before = layoutTree(t).pos;
+    const moved = M.placeNodes(t, before, [drawing], 300, 50);
+    const after = layoutTree(moved).pos;
+    expect(M.isManual(moved)).toBe(true);
+    expect(after[drawing]).toMatchObject({ x: Math.round(before[drawing].x + 300), y: before[drawing].y + 50 });
+    expect(after[old].x).toBe(Math.round(before[old].x));
+    expect(after[machining].x).toBe(Math.round(before[machining].x));
+    expect(M.autoArrange(moved).nodes).toEqual(t.nodes);
+  });
+
+  it("固定过位置后新加的框不压别人，原有的框不动", () => {
+    const { t, machining } = sample();
+    const fixed = M.placeNodes(t, layoutTree(t).pos);
+    let next = fixed;
+    for (let i = 0; i < 3; i++) next = addChild(next, "n1").tree;
+    next = addChild(next, machining).tree;
+    const { pos } = layoutTree(next);
+    expect(overlaps(pos)).toBe(false);
+    expect(pos[machining].x).toBe(fixed.nodes[machining].x);
+  });
+
+  it("固定过位置后插上层事件：新事件占原位置，下面整枝往下挪；调顺序时两枝对调", () => {
+    const { t, drawing, old, machining } = sample();
+    const fixed = M.placeNodes(t, layoutTree(t).pos);
+    const r = M.addParent(fixed, drawing);
+    expect(r.tree.nodes[r.id as string]).toMatchObject({ x: fixed.nodes[drawing].x, y: fixed.nodes[drawing].y });
+    expect(r.tree.nodes[old].y).toBe((fixed.nodes[old].y as number) + M.LEVEL_H);
+    const swapped = moveNode(fixed, drawing, 1);
+    expect(swapped.nodes[drawing].x).toBe(fixed.nodes[machining].x);
+    expect(swapped.nodes[machining].x).toBe(fixed.nodes[drawing].x);
+  });
+
+  it("改大小有上下限；固定过位置时左边不动", () => {
+    const { t, machining } = sample();
+    const fixed = M.placeNodes(t, layoutTree(t).pos);
+    const pos = layoutTree(fixed).pos;
+    const box = pos[machining];
+    const n = M.resizeNode(fixed, machining, pos, 100, 0).nodes[machining];
+    expect(n.w).toBe(box.w + 100);
+    expect(n.h).toBeUndefined();
+    expect((n.x as number) - (n.w as number) / 2).toBe(box.x - box.w / 2);
+    expect(M.resizeNode(t, machining, pos, 9999, 40).nodes[machining]).toMatchObject({ w: M.MAX_W, h: box.h + 40 });
+    expect(M.resizeNode(t, machining, pos, -9999, 0).nodes[machining].w).toBe(M.MIN_W);
+  });
+
+  it("固定过位置的树放大框：挡路的让开，不重叠；不相干的不动", () => {
+    const { t, drawing, old, unchecked, machining } = sample();
+    const fixed = M.placeNodes(t, layoutTree(t).pos);
+    const pos = layoutTree(fixed).pos;
+    for (const [id, dw, dh] of [[old, 300, 0], [drawing, 0, 300], [old, 300, 200]] as const) {
+      const next = M.resizeNode(fixed, id, pos, dw, dh);
+      expect(overlaps(layoutTree(next).pos)).toBe(false);
+      expect(next.nodes.n1.x).toBe(fixed.nodes.n1.x);
+    }
+    const wide = M.resizeNode(fixed, old, pos, 300, 0);
+    expect(wide.nodes[unchecked].x).toBeGreaterThan(fixed.nodes[unchecked].x as number);
+    expect(wide.nodes[machining].x).toBe(fixed.nodes[machining].x);
   });
 });

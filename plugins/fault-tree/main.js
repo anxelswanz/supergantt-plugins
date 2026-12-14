@@ -1,6 +1,6 @@
 /**
- * 故障树分析插件：事项作顶事件，用或门/与门往下拆到基本事件，
- * 按门的逻辑推出因果链与最小割集。
+ * 故障树分析插件：事项作顶事件，一层层往下拆原因，按「任一即可 / 需同时发生」推出因果链与可能的原因组合。
+ * 数据里的 gate（or / and）就是这个逻辑；界面上不出现「或门 / 与门」这类术语和符号。
  * 数据在 data/trees.json（按项目分开，卸载不删）；停用前未落盘的改动在 onunload 写入。
  * 树引用事项用 noteId，改分拣类型后仍认得。单文件无 import，React 用 api.react。
  */
@@ -12,10 +12,11 @@ export const STORE_FILE = "trees.json";
 export const KIND_LABELS = {
   top: "顶事件",
   intermediate: "中间事件",
-  basic: "基本事件",
-  undeveloped: "未展开事件",
+  basic: "末端事件",
+  undeveloped: "暂不细查",
 };
-export const GATE_LABELS = { or: "或门", and: "与门" };
+/** 下层原因怎样导致上层：or 任一个就够，and 要全部一起 */
+export const GATE_LABELS = { or: "任一即可", and: "需同时发生" };
 export const STATUS_LABELS = { open: "待验证", confirmed: "已确认", ruled: "已排除" };
 export const ROLE_LABELS = { phenomenon: "现象", cause: "原因", action: "对策" };
 export const ACTION_LABELS = { todo: "待做", doing: "进行中", done: "已完成", ineffective: "无效" };
@@ -193,7 +194,87 @@ export function moveNode(tree, id, delta) {
   if (j < 0 || j >= parent.children.length) return tree;
   const children = [...parent.children];
   [children[i], children[j]] = [children[j], children[i]];
-  return withNodes(tree, { ...tree.nodes, [parent.id]: { ...parent, children } });
+  const nodes = { ...tree.nodes, [parent.id]: { ...parent, children } };
+  // 位置手动摆过的树：光换顺序画面上看不出来，两枝的横向位置也对调
+  const a = tree.nodes[id];
+  const b = tree.nodes[parent.children[j]];
+  if (isPlaced(a) && isPlaced(b)) {
+    const shift = (from, dx) => {
+      for (const x of subtreeIds(tree, from)) if (isPlaced(nodes[x])) nodes[x] = { ...nodes[x], x: nodes[x].x + dx };
+    };
+    shift(a.id, b.x - a.x);
+    shift(b.id, a.x - b.x);
+  }
+  return withNodes(tree, nodes);
+}
+
+/**
+ * 在 id 上面加一层「上层事件」，返回 { tree, id }。
+ * 中间的事件：新事件插在它和原上层之间；顶事件：新事件成为新的顶事件。对策没有上层事件
+ */
+export function addParent(tree, id, init = {}) {
+  const n = tree.nodes[id];
+  if (!n || isAction(n)) return { tree, id: null };
+  const seq = tree.seq + 1;
+  const upperId = `n${seq}`;
+  const parent = parentOf(tree, id);
+  const upper = node(upperId, { ...init, kind: parent ? "intermediate" : "top", children: [id] });
+  const nodes = { ...tree.nodes, [upperId]: upper };
+  if (parent) {
+    nodes[parent.id] = { ...parent, children: parent.children.map((c) => (c === id ? upperId : c)) };
+  } else {
+    nodes[id] = { ...n, kind: causeKids(tree, n).length ? "intermediate" : "basic" };
+  }
+  // 手动摆过位置：新事件占原来的位置，原事件连同下面整枝往下挪一层
+  if (isPlaced(n)) {
+    upper.x = n.x;
+    upper.y = n.y;
+    for (const x of subtreeIds(tree, id)) if (isPlaced(nodes[x])) nodes[x] = { ...nodes[x], y: nodes[x].y + LEVEL_H };
+  }
+  const next = { ...tree, seq, nodes, root: parent ? tree.root : upperId };
+  // 顶事件关联的事项还挂在原节点上，记下来，「打开故障树」和关闭事项才找得到它
+  if (!parent && n.itemRef && !tree.nodes[tree.source]?.itemRef) next.source = id;
+  return { tree: next, id: upperId };
+}
+
+/** 这棵树是从哪个事件建起的（事项挂在它上面）。没在顶上加过层时就是顶事件 */
+export function sourceNode(tree) {
+  const s = tree.source ? tree.nodes[tree.source] : null;
+  return s?.itemRef ? s : tree.nodes[tree.root];
+}
+
+/**
+ * 能不能只去掉这一层（下面的接上去）。
+ * 顶事件要恰好只有一个下层事件，而且自己没关联事项 —— 否则树的来源就丢了
+ */
+export function canRemoveLayer(tree, id) {
+  const n = tree.nodes[id];
+  if (!n || isAction(n)) return false;
+  const causes = causeKids(tree, n).length;
+  return id === tree.root ? causes === 1 && !n.itemRef : causes > 0;
+}
+
+/** 「加上层事件」的反操作：只删这一个，它下面挂的接到上一层 */
+export function removeLayer(tree, id) {
+  if (!canRemoveLayer(tree, id)) return tree;
+  const n = tree.nodes[id];
+  const nodes = { ...tree.nodes };
+  delete nodes[id];
+  const parent = parentOf(tree, id);
+  let root = tree.root;
+  if (parent) {
+    nodes[parent.id] = {
+      ...parent,
+      children: parent.children.flatMap((c) => (c === id ? n.children : [c])),
+      // 上层只有它这一个原因时，连「任一 / 同时」一起接过去，逻辑不变
+      ...(causeKids(tree, parent).length === 1 ? { gate: n.gate } : {}),
+    };
+  } else {
+    root = causeKids(tree, n)[0];
+    const top = nodes[root];
+    nodes[root] = { ...top, kind: "top", children: [...top.children, ...n.children.filter((c) => c !== root)] };
+  }
+  return { ...tree, root, nodes };
 }
 
 /**
@@ -465,14 +546,12 @@ export function outline(tree) {
       lines.push(`${head}→ 对策：${n.label || "（未填写）"}（${ACTION_LABELS[n.actionStatus ?? "todo"]}${due}）`);
       return;
     }
-    const kind = isLeaf(n) ? (n.kind === "basic" ? "○" : "◇") : `[${GATE_LABELS[n.gate]}]`;
-    const status = isLeaf(n) && n.status !== "open" ? `（${STATUS_LABELS[n.status]}）` : "";
-    const label = n.label || "（未填写）";
-    lines.push(
-      depth === 0
-        ? `${KIND_LABELS.top}：${label}  ${kind}`
-        : `${head}${isLeaf(n) ? `${kind} ${label}` : `${label}  ${kind}`}${status}`,
-    );
+    const marks = [];
+    if (causeKids(tree, n).length > 1) marks.push(GATE_LABELS[n.gate]);
+    if (isLeaf(n) && n.kind === "undeveloped") marks.push(KIND_LABELS.undeveloped);
+    if (isLeaf(n) && n.status !== "open") marks.push(STATUS_LABELS[n.status]);
+    const label = `${n.label || "（未填写）"}${marks.length ? `（${marks.join("，")}）` : ""}`;
+    lines.push(depth === 0 ? `${KIND_LABELS.top}：${label}` : `${head}${label}`);
     if (n.note) lines.push(`${prefix}${depth === 0 ? "" : last ? "   " : "│  "}  备注：${n.note}`);
     const next = depth === 0 ? "" : prefix + (last ? "   " : "│  ");
     n.children.forEach((c, i) => walk(c, next, i === n.children.length - 1, depth + 1));
@@ -483,42 +562,176 @@ export function outline(tree) {
 
 /* ---------------- 布局 ---------------- */
 
-export const NODE_W = 176;
+/** 事件框默认宽、拖大拖小的范围、最小高（字多了自己往下长） */
+export const NODE_W = 200;
+export const MIN_W = 150;
+export const MAX_W = 560;
 export const BOX_H = 66;
-/** 事件框底到符号顶的短竖线 */
-const STEM = 8;
-const SYMBOL_H = 22;
-export const LEVEL_H = 140;
+/** 上下两层之间的空档：放连线和「任一即可 / 需同时发生」 */
+const V_GAP = 72;
+export const LEVEL_H = BOX_H + V_GAP;
 const H_GAP = 28;
 const PAD = 48;
 
-/** 叶子自左排开，父节点居中于首尾子节点上方。返回各框顶边中点 */
-export function layoutTree(tree) {
-  const pos = {};
-  let cursor = 0;
-  let maxDepth = 0;
-  const place = (id, depth) => {
+const widthOf = (n) => n.w ?? NODE_W;
+/** sizes 是画布上量出来的实际高度 */
+const heightOf = (n, sizes) => Math.max(sizes[n.id] ?? 0, n.h ?? BOX_H);
+/** 位置被固定过（拖过之后整棵树都固定） */
+export const isPlaced = (n) => Number.isFinite(n?.x) && Number.isFinite(n?.y);
+export const isManual = (tree) => Object.values(tree.nodes).some(isPlaced);
+
+/** 自动排：每个子树占一段横向空间，父节点居中于首尾子节点上方；同一层顶边对齐 */
+function autoLayout(tree, sizes) {
+  const kidsOf = (n) => n.children.filter((c) => tree.nodes[c]);
+  const sum = (xs) => xs.reduce((a, b) => a + b, 0) + H_GAP * Math.max(0, xs.length - 1);
+  const span = {};
+  const rowH = [];
+  const measure = (id, depth) => {
     const n = tree.nodes[id];
-    maxDepth = Math.max(maxDepth, depth);
-    const y = PAD + depth * LEVEL_H;
-    const kids = n.children.filter((c) => tree.nodes[c]);
-    if (kids.length === 0) {
-      const x = PAD + cursor + NODE_W / 2;
-      cursor += NODE_W + H_GAP;
-      pos[id] = { x, y };
-      return x;
+    rowH[depth] = Math.max(rowH[depth] ?? 0, heightOf(n, sizes));
+    const kids = kidsOf(n).map((c) => measure(c, depth + 1));
+    return (span[id] = Math.max(widthOf(n), sum(kids)));
+  };
+  measure(tree.root, 0);
+  const rowY = [PAD];
+  for (let d = 1; d < rowH.length; d++) rowY[d] = rowY[d - 1] + rowH[d - 1] + V_GAP;
+
+  const pos = {};
+  const place = (id, depth, left) => {
+    const n = tree.nodes[id];
+    const kids = kidsOf(n);
+    const w = widthOf(n);
+    let x = left + span[id] / 2;
+    if (kids.length) {
+      let cursor = left + (span[id] - sum(kids.map((c) => span[c]))) / 2;
+      const xs = kids.map((c) => {
+        const cx = place(c, depth + 1, cursor);
+        cursor += span[c] + H_GAP;
+        return cx;
+      });
+      const mid = (xs[0] + xs[xs.length - 1]) / 2;
+      x = Math.min(left + span[id] - w / 2, Math.max(left + w / 2, mid));
     }
-    const xs = kids.map((c) => place(c, depth + 1));
-    const x = (xs[0] + xs[xs.length - 1]) / 2;
-    pos[id] = { x, y };
+    pos[id] = { x, y: rowY[depth], w, h: heightOf(n, sizes) };
     return x;
   };
-  if (tree.nodes[tree.root]) place(tree.root, 0);
+  place(tree.root, 0, PAD);
+  return pos;
+}
+
+/** 两个框是否挨上了。mx / my 是要求留出的空隙 */
+const hits = (a, b, mx = H_GAP / 2, my = 8) =>
+  Math.abs(a.x - b.x) < (a.w + b.w) / 2 + mx && a.y < b.y + b.h + my && a.y + a.h + my > b.y;
+
+/** 固定过位置的照摆；还没有位置的挨着上层放，避开已有的框 */
+function manualLayout(tree, sizes) {
+  const pos = {};
+  const box = (n, x, y) => ({ x, y, w: widthOf(n), h: heightOf(n, sizes) });
+  for (const n of Object.values(tree.nodes)) if (isPlaced(n)) pos[n.id] = box(n, n.x, n.y);
+  const walk = (id) => {
+    const n = tree.nodes[id];
+    for (const c of n.children) {
+      const kid = tree.nodes[c];
+      if (!kid) continue;
+      if (!pos[c]) {
+        const p = pos[id];
+        const sibs = n.children.map((s) => pos[s]).filter(Boolean);
+        const spot = box(kid, p.x, p.y + p.h + V_GAP);
+        if (sibs.length) spot.x = Math.max(...sibs.map((s) => s.x + s.w / 2)) + H_GAP + spot.w / 2;
+        for (let hit; (hit = Object.values(pos).find((b) => hits(spot, b))); ) spot.x = hit.x + hit.w / 2 + H_GAP + spot.w / 2;
+        pos[c] = spot;
+      }
+      walk(c);
+    }
+  };
+  const root = tree.nodes[tree.root];
+  pos[tree.root] ??= box(root, PAD + widthOf(root) / 2, PAD);
+  walk(tree.root);
+  return pos;
+}
+
+/** 返回 { pos: {id: {x 中线, y 顶边, w, h}}, left, top, width, height }，后四个是带边距的外框 */
+export function layoutTree(tree, sizes = {}) {
+  if (!tree.nodes[tree.root]) return { pos: {}, left: 0, top: 0, width: NODE_W, height: BOX_H };
+  const pos = isManual(tree) ? manualLayout(tree, sizes) : autoLayout(tree, sizes);
+  const all = Object.values(pos);
+  const left = Math.min(...all.map((b) => b.x - b.w / 2)) - PAD;
+  const top = Math.min(...all.map((b) => b.y)) - PAD;
   return {
     pos,
-    width: Math.max(cursor - H_GAP, NODE_W) + PAD * 2,
-    height: PAD * 2 + maxDepth * LEVEL_H + BOX_H + STEM + SYMBOL_H,
+    left,
+    top,
+    width: Math.max(...all.map((b) => b.x + b.w / 2)) + PAD - left,
+    height: Math.max(...all.map((b) => b.y + b.h)) + PAD - top,
   };
+}
+
+/**
+ * 把画面上现在的位置写进树里，之后哪个框都不会自己跑；ids 里的再挪 (dx, dy)。
+ * pos 是 layoutTree 的结果
+ */
+export function placeNodes(tree, pos, ids = [], dx = 0, dy = 0) {
+  const moved = new Set(ids);
+  const nodes = {};
+  for (const [id, n] of Object.entries(tree.nodes)) {
+    const p = pos[id];
+    const m = moved.has(id);
+    nodes[id] = p ? { ...n, x: Math.round(p.x + (m ? dx : 0)), y: Math.round(p.y + (m ? dy : 0)) } : n;
+  }
+  return { ...tree, nodes };
+}
+
+/** 丢掉手动摆的位置，回到自动排列（拖大过的尺寸保留） */
+export function autoArrange(tree) {
+  if (!isManual(tree)) return tree;
+  const nodes = {};
+  for (const [id, { x: _x, y: _y, ...n }] of Object.entries(tree.nodes)) nodes[id] = n;
+  return { ...tree, nodes };
+}
+
+/**
+ * 框变大后把被它盖住的框推开：原来整个在它下面的往下推，其余往右推，推出去又压到别人就接着推。
+ * 每个框最多挪一次；本来就叠在一起的（人自己摆的）不管。返回要挪的 {id: {x, y}}
+ */
+function pushAside(pos, id, grown) {
+  const old = pos[id];
+  const rest = Object.entries(pos)
+    .filter(([k, b]) => k !== id && !hits(b, old, 0, 0))
+    .sort(([, a], [, b]) => a.y - b.y || a.x - b.x);
+  const fixed = [grown];
+  const moves = {};
+  for (;;) {
+    const i = rest.findIndex(([, b]) => fixed.some((f) => hits(b, f)));
+    if (i < 0) return moves;
+    const [[key, from]] = rest.splice(i, 1);
+    const spot = { ...from };
+    const below = from.y >= old.y + old.h;
+    for (let hit; (hit = fixed.find((f) => hits(spot, f))); ) {
+      if (below) spot.y = hit.y + hit.h + 16;
+      else spot.x = hit.x + hit.w / 2 + H_GAP + spot.w / 2;
+    }
+    fixed.push(spot);
+    moves[key] = { x: Math.round(spot.x), y: Math.round(spot.y) };
+  }
+}
+
+/** 拖右下角：改宽和高。手动摆过的树左边不动，只往右、往下长，挡路的框让开。pos 是 layoutTree 的结果 */
+export function resizeNode(tree, id, pos, dw, dh) {
+  const n = tree.nodes[id];
+  const box = pos[id];
+  if (!n || !box) return tree;
+  const w = Math.round(Math.min(MAX_W, Math.max(MIN_W, box.w + dw)));
+  const patch = { w };
+  // 只是横着拖就别把高度钉死：变宽后字的行数变少，框该跟着变矮
+  if (Math.abs(dh) > 8) patch.h = Math.round(Math.max(BOX_H, box.h + dh));
+  if (isPlaced(n)) patch.x = Math.round(box.x - box.w / 2 + w / 2);
+  const nodes = { ...tree.nodes, [id]: { ...n, ...patch } };
+  // 自动排列的树布局自己会让位，只有固定过位置的要推
+  if (isPlaced(n)) {
+    const grown = { x: patch.x, y: box.y, w, h: patch.h ?? box.h };
+    for (const [other, spot] of Object.entries(pushAside(pos, id, grown))) nodes[other] = { ...nodes[other], ...spot };
+  }
+  return { ...tree, nodes };
 }
 
 /* ---------------- 视图 ---------------- */
@@ -528,28 +741,16 @@ const shortDay = (iso) => (iso && iso.slice(0, 4) === String(new Date().getFullY
 
 const uid = () => `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 
-/** 门 / 事件符号的 SVG 路径。(cx, t) 是符号顶边中点 */
-function symbolPath(kind, gate, cx, t) {
-  if (kind === "basic") return null; // 圆，单独画
-  if (kind === "undeveloped") {
-    return `M${cx},${t} L${cx + 12},${t + 11} L${cx},${t + 22} L${cx - 12},${t + 11} Z`;
-  }
-  return gate === "and"
-    ? `M${cx - 12},${t + 22} L${cx - 12},${t + 11} A12,11 0 0 1 ${cx + 12},${t + 11} L${cx + 12},${t + 22} Z`
-    : `M${cx - 13},${t + 22} Q${cx - 12},${t + 8} ${cx},${t} Q${cx + 12},${t + 8} ${cx + 13},${t + 22} Q${cx},${t + 15} ${cx - 13},${t + 22} Z`;
-}
-
-/** 门的输入从哪里伸出去：或门是凹进去的底，与门是平底 */
-const gateBottom = (gate, t) => t + (gate === "and" ? 22 : 18);
-
 export function onload(api) {
   const React = api.react;
   const h = React.createElement;
-  const { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } = React;
+  const { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } = React;
 
   /* ---------------- 共享状态 ---------------- */
 
   const state = { store: emptyStore(), activeTree: null, loaded: false, version: 0 };
+  /** 画布上量到的框高，按树分开。给手动摆过的树放新框时用，免得压住长高的框 */
+  const measured = {};
   const subs = new Set();
   const notify = () => {
     state.version += 1;
@@ -623,7 +824,7 @@ export function onload(api) {
 
   const treesOf = (projectId) => state.store.trees.filter((t) => t.projectId === projectId);
   const treeWithTop = (ref, projectId) =>
-    treesOf(projectId).find((t) => t.nodes[t.root]?.itemRef === ref) ?? null;
+    treesOf(projectId).find((t) => sourceNode(t)?.itemRef === ref || t.nodes[t.root]?.itemRef === ref) ?? null;
 
   const createTree = (label, ref, at = localDay()) => {
     const project = api.data.project();
@@ -696,11 +897,14 @@ export function onload(api) {
         const hit = Object.values(t.nodes).find((n) => n.itemRef === ref);
         if (!hit) continue;
         const top = hit.id === t.root;
+        const source = !top && hit.id === sourceNode(t).id;
         return {
-          text: top ? "故障树" : "故障树·原因",
+          text: top || source ? "故障树" : "故障树·原因",
           title: top
             ? `「${treeTitle(t)}」的顶事件`
-            : `是「${treeTitle(t)}」里的一个${KIND_LABELS[hit.kind]}`,
+            : source
+              ? `「${treeTitle(t)}」这棵树是从这条事项建起的`
+              : `是「${treeTitle(t)}」里的一个事件`,
           color: "#d97706",
         };
       }
@@ -774,39 +978,113 @@ export function onload(api) {
   function Canvas({ tree, selected, onSelect, editing, setEditing, highlight, ops, candidates }) {
     const box = useRef(null);
     const [view, setView] = useState({ x: 0, y: 0, k: 1 });
-    const drag = useRef(null);
-    const layout = useMemo(() => layoutTree(tree), [tree]);
-    const ev = useMemo(() => evaluate(tree), [tree]);
+    /** 拖空白处平移 */
+    const pan = useRef(null);
+    const [sizes, setSizes] = useState({});
+    /** 正在拖框 / 改大小：tree => tree，松手才真的写进去 */
+    const [preview, setPreview] = useState(null);
+    const gesture = useRef(null);
+    /** 刚拖完：浏览器随后补的那一下 click 不算 */
+    const dragged = useRef(false);
+
+    const shown = useMemo(() => (preview ? preview(tree) : tree), [tree, preview]);
+    const layout = useMemo(() => layoutTree(shown, sizes), [shown, sizes]);
+    const ev = useMemo(() => evaluate(shown), [shown]);
+    const manual = isManual(tree);
+
+    const reportSize = useCallback((id, height) => {
+      if (!height) return;
+      (measured[tree.id] ??= {})[id] = height;
+      setSizes((all) => (all[id] === height ? all : { ...all, [id]: height }));
+    }, []);
+
+    /** 按下 → 拖过几个像素才算拖动。make(dx, dy) 给出这一步要对树做的改动（画布坐标） */
+    const startGesture = (e, id, make) => {
+      const x0 = e.clientX;
+      const y0 = e.clientY;
+      const k = view.k;
+      let apply = null;
+      const move = (m) => {
+        const dx = m.clientX - x0;
+        const dy = m.clientY - y0;
+        if (!apply) {
+          if (Math.abs(dx) + Math.abs(dy) <= 4) return;
+          dragged.current = true;
+          onSelect(id);
+        }
+        apply = make(dx / k, dy / k);
+        const next = apply;
+        setPreview(() => next);
+      };
+      const stop = () => {
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", up);
+        window.removeEventListener("pointercancel", cancel);
+        gesture.current = null;
+        setPreview(null);
+        setTimeout(() => (dragged.current = false), 0);
+      };
+      const up = () => {
+        if (apply) ops.apply(apply);
+        stop();
+      };
+      const cancel = () => stop();
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", up);
+      window.addEventListener("pointercancel", cancel);
+      gesture.current = stop;
+    };
+    useEffect(() => () => gesture.current?.(), []);
+
+    /** 拖框：默认只动这一个；按住 Shift 连下面整枝一起 */
+    const startMove = (e, id) => {
+      const base = layout.pos;
+      const ids = e.shiftKey ? subtreeIds(tree, id) : [id];
+      startGesture(e, id, (dx, dy) => (t) => placeNodes(t, base, ids, dx, dy));
+    };
+    const startResize = (e, id) => {
+      const base = layout.pos;
+      startGesture(e, id, (dw, dh) => (t) => resizeNode(t, id, base, dw, dh));
+    };
 
     const fit = () => {
       const el = box.current;
       if (!el) return;
       const w = el.clientWidth || 800;
       const hgt = el.clientHeight || 600;
-      const k = Math.min(1, Math.max(0.3, Math.min(w / layout.width, hgt / layout.height)));
-      setView({ k, x: (w - layout.width * k) / 2, y: Math.max(0, (hgt - layout.height * k) / 2) * 0.4 });
+      const { left, top, width, height } = layout;
+      const k = Math.min(1, Math.max(0.3, Math.min(w / width, hgt / height)));
+      setView({ k, x: (w - width * k) / 2 - left * k, y: Math.max(0, (hgt - height * k) / 2) * 0.4 - top * k });
     };
     // 换树才重新摆到中间；同树内加减节点不动视角，免得编辑就跳
     useLayoutEffect(fit, [tree.id]);
+    /** 「自动排列」之后等新布局出来再适应视野 */
+    const refit = useRef(false);
+    useLayoutEffect(() => {
+      if (!refit.current) return;
+      refit.current = false;
+      fit();
+    }, [layout]);
 
-    // 选中节点跑出可视区就拉回来（键盘导航、新建子事件时）
+    // 选中节点跑出可视区就拉回来（键盘导航、新建子事件时）。拖框时不跟，不然画面会跟着手跑
     useEffect(() => {
       const el = box.current;
       const p = selected && layout.pos[selected];
-      if (!el || !p) return;
+      if (!el || !p || gesture.current) return;
       setView((v) => {
         const sx = v.x + p.x * v.k;
         const sy = v.y + p.y * v.k;
-        const half = (NODE_W / 2) * v.k;
+        const half = (p.w / 2) * v.k;
+        const tall = (p.h + 40) * v.k;
         const m = 24;
         let { x, y } = v;
         if (sx - half < m) x += m - (sx - half);
         if (sx + half > el.clientWidth - m) x -= sx + half - (el.clientWidth - m);
         if (sy < m) y += m - sy;
-        if (sy + (BOX_H + 40) * v.k > el.clientHeight - m) y -= sy + (BOX_H + 40) * v.k - (el.clientHeight - m);
+        else if (sy + tall > el.clientHeight - m) y -= Math.min(sy - m, sy + tall - (el.clientHeight - m));
         return x === v.x && y === v.y ? v : { ...v, x, y };
       });
-    }, [selected, layout]);
+    }, [selected, Object.keys(tree.nodes).length]);
 
     const zoomAt = (factor, cx, cy) =>
       setView((v) => {
@@ -833,19 +1111,19 @@ export function onload(api) {
     }, []);
 
     const onPointerDown = (e) => {
-      if (e.button !== 0 || e.target.closest?.(".ft-node, .ft-tools, .ft-zoom")) return;
-      drag.current = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y, moved: false };
+      if (e.button !== 0 || e.target.closest?.(".ft-node, .ft-tools, .ft-zoom, .ft-logic")) return;
+      pan.current = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y, moved: false };
       e.currentTarget.setPointerCapture?.(e.pointerId);
     };
     const onPointerMove = (e) => {
-      const d = drag.current;
+      const d = pan.current;
       if (!d) return;
       if (Math.abs(e.clientX - d.x) + Math.abs(e.clientY - d.y) > 3) d.moved = true;
       setView((v) => ({ ...v, x: d.vx + e.clientX - d.x, y: d.vy + e.clientY - d.y }));
     };
     const onPointerUp = () => {
-      const d = drag.current;
-      drag.current = null;
+      const d = pan.current;
+      pan.current = null;
       // 点空白处（没拖动）= 取消选中
       if (d && !d.moved) onSelect(null);
     };
@@ -873,7 +1151,7 @@ export function onload(api) {
         if (parent.children[i]) onSelect(parent.children[i]);
       };
       const keys = {
-        Tab: () => ops.addChild(selected),
+        Tab: () => (e.shiftKey ? ops.addParent(selected) : ops.addChild(selected)),
         Enter: () => ops.addSibling(selected),
         Backspace: () => ops.remove(selected),
         Delete: () => ops.remove(selected),
@@ -894,49 +1172,49 @@ export function onload(api) {
     const color = (s) => (s === "confirmed" ? "var(--ft-hot)" : s === "ruled" ? "var(--ft-dim)" : "var(--ft-line)");
     const hl = highlight ? new Set(highlight) : null;
 
-    // 连线：父门底 → 汇流横线 → 子框顶。成立的几条后画，压在别的上面
+    // 连线：上层框底 → 汇流横线 → 下层框顶。成立的几条后画，压在别的上面
     const edges = [];
-    for (const n of Object.values(tree.nodes)) {
+    for (const n of Object.values(shown.nodes)) {
       const p = layout.pos[n.id];
       if (!p) continue;
-      const from = gateBottom(n.gate, p.y + BOX_H + STEM);
-      const bus = p.y + LEVEL_H - 20;
+      const bottom = p.y + p.h;
       for (const c of n.children) {
         const q = layout.pos[c];
         if (!q) continue;
-        if (isAction(tree.nodes[c])) {
-          // 对策：从框底偏右单独拉一根绿色虚线下来，不经过门，也不接原因那条汇流线
-          const ax = p.x + NODE_W / 2 - 18;
-          const abus = p.y + LEVEL_H - 30;
-          edges.push({
-            key: `${n.id}-${c}`,
-            d: `M${ax},${p.y + BOX_H} V${abus} H${q.x} V${q.y}`,
-            s: "action",
-            dim: hl && !hl.has(c),
-          });
-          continue;
+        const action = isAction(shown.nodes[c]);
+        // 对策：从框底偏右单独拉一根绿色虚线，不接原因那条汇流线
+        const from = action ? p.x + p.w / 2 - 18 : p.x;
+        let d;
+        if (q.y >= bottom + 16) {
+          const bus = bottom + Math.min(action ? 30 : 40, (q.y - bottom) / 2);
+          d = `M${from},${bottom} V${bus} H${q.x} V${q.y}`;
+        } else {
+          // 下层框被拖到旁边或上面去了：绕一下，仍然从底下出、从顶上进
+          const side = q.x >= p.x ? (p.x + p.w / 2 + q.x - q.w / 2) / 2 : (p.x - p.w / 2 + q.x + q.w / 2) / 2;
+          d = `M${from},${bottom} V${bottom + 14} H${side} V${q.y - 14} H${q.x} V${q.y}`;
         }
         edges.push({
           key: `${n.id}-${c}`,
-          d: `M${p.x},${from} V${bus} H${q.x} V${q.y}`,
-          s: ev[c],
-          dim: hl && !(hl.has(c) || subtreeIds(tree, c).some((x) => hl.has(x))),
+          d,
+          s: action ? "action" : ev[c],
+          dim: hl && (action ? !hl.has(c) : !subtreeIds(shown, c).some((x) => hl.has(x))),
         });
       }
     }
     const rank = { action: -1, ruled: 0, open: 1, confirmed: 2 };
     edges.sort((a, b) => rank[a.s] - rank[b.s]);
 
-    const nodes = Object.values(tree.nodes).filter((n) => layout.pos[n.id]);
+    const nodes = Object.values(shown.nodes).filter((n) => layout.pos[n.id]);
     const r = box.current?.getBoundingClientRect();
-    const roots = rootCauses(tree, ev);
+    const roots = rootCauses(shown, ev);
+    const source = sourceNode(shown).id;
     const today = localDay();
 
     return h(
       "div",
       {
         ref: box,
-        className: "ft-canvas",
+        className: `ft-canvas${preview ? " ft-dragging" : ""}`,
         tabIndex: 0,
         "aria-label": "故障树画布",
         onPointerDown,
@@ -968,63 +1246,53 @@ export function onload(api) {
               opacity: e.dim ? 0.25 : 1,
             }),
           ),
-          nodes.map((n) => {
-            if (isAction(n)) return null;
-            const p = layout.pos[n.id];
-            const t = p.y + BOX_H + STEM;
-            const s = ev[n.id];
-            const c = color(s);
-            const dim = hl && !hl.has(n.id);
-            const path = symbolPath(n.kind, n.gate, p.x, t);
-            const fill = s === "confirmed" ? "var(--ft-hot-soft)" : "var(--surface)";
-            return h(
-              "g",
-              { key: n.id, opacity: dim ? 0.3 : 1 },
-              h("line", { x1: p.x, y1: p.y + BOX_H, x2: p.x, y2: t, stroke: c, strokeWidth: 1.25 }),
-              path
-                ? h("path", { d: path, fill, stroke: c, strokeWidth: 1.5, strokeLinejoin: "round" })
-                : h("circle", { cx: p.x, cy: t + 11, r: 10, fill, stroke: c, strokeWidth: 1.5 }),
-              !isLeaf(n) &&
-                h(
-                  "text",
-                  {
-                    x: p.x,
-                    y: t + (n.gate === "and" ? 17 : 15),
-                    textAnchor: "middle",
-                    className: "ft-gate-text",
-                    fill: c,
-                  },
-                  n.gate === "and" ? "与" : "或",
-                ),
-              n.kind === "basic" &&
-                s !== "open" &&
-                h(
-                  "text",
-                  { x: p.x, y: t + 15, textAnchor: "middle", className: "ft-gate-text", fill: c },
-                  s === "confirmed" ? "✓" : "✕",
-                ),
-            );
-          }),
         ),
-        nodes.map((n) =>
-          h(NodeCard, {
+        nodes.map((n) => {
+          const parent = isAction(n) ? parentOf(shown, n.id)?.id : null;
+          return h(NodeCard, {
             key: n.id,
-            tree,
+            tree: shown,
             n,
             pos: layout.pos[n.id],
             status: ev[n.id],
             rootCause: roots.has(n.id),
-            temporary: isAction(n) && parentOf(tree, n.id)?.id === tree.root,
+            temporary: !!parent && (parent === shown.root || parent === source),
             today,
             selected: selected === n.id,
             editing: editing === n.id,
             dim: hl && !hl.has(n.id),
+            dragged,
             onSelect,
             setEditing,
+            onMoveStart: startMove,
+            onResizeStart: startResize,
+            onSize: reportSize,
             ops,
             candidates,
+          });
+        }),
+        // 下面有两个以上原因时才需要说清楚是「任一」还是「同时」；点一下切换
+        nodes
+          .filter((n) => !isAction(n) && causeKids(shown, n).length > 1)
+          .map((n) => {
+            const p = layout.pos[n.id];
+            const and = n.gate === "and";
+            return h(
+              "button",
+              {
+                key: `logic-${n.id}`,
+                className: `ft-logic${and ? " ft-logic-and" : ""}${hl && !hl.has(n.id) ? " ft-faded" : ""}`,
+                style: { left: p.x, top: p.y + p.h + 8 },
+                "data-logic": n.id,
+                title: and
+                  ? "下面的原因全部同时出现，上面这件事才会发生。点一下改成「任一即可」"
+                  : "下面任何一个原因出现，上面这件事就会发生。点一下改成「需同时发生」",
+                onClick: () => ops.update(n.id, { gate: and ? "or" : "and" }),
+                onKeyDown: (e) => (e.key === "Enter" || e.key === " ") && e.stopPropagation(),
+              },
+              GATE_LABELS[n.gate],
+            );
           }),
-        ),
       ),
       h(
         "div",
@@ -1033,11 +1301,23 @@ export function onload(api) {
         h("span", { className: "ft-zoom-k" }, `${Math.round(view.k * 100)}%`),
         h("button", { title: "放大", onClick: () => zoomAt(1.2, (r?.width ?? 800) / 2, (r?.height ?? 600) / 2) }, "+"),
         h("button", { title: "整棵树放进视野", onClick: fit }, "适应"),
+        manual &&
+          h(
+            "button",
+            {
+              title: "丢掉手动摆的位置，重新自动排整齐（可以撤销）",
+              onClick: () => {
+                refit.current = true;
+                ops.apply(autoArrange);
+              },
+            },
+            "自动排列",
+          ),
       ),
       h(
         "div",
         { className: "ft-keys" },
-        "Tab 子事件 · ↵ 同级 · 空格 改名 · ⌫ 删除 · ⌥←→ 调顺序 · ⌘Z 撤销 · 拖空白处平移 · ⌘ + 滚轮缩放",
+        "拖框移动（⇧ 连下层一起）· 拖右下角放大 · Tab 子事件 · ⇧Tab 上层事件 · ↵ 同级 · 空格 改名 · ⌫ 删除 · ⌘Z 撤销 · ⌘ + 滚轮缩放",
       ),
     );
   }
@@ -1053,11 +1333,26 @@ export function onload(api) {
     selected,
     editing,
     dim,
+    dragged,
     onSelect,
     setEditing,
+    onMoveStart,
+    onResizeStart,
+    onSize,
     ops,
     candidates,
   }) {
+    const el = useRef(null);
+    // 框高跟着字走，量出来交给布局
+    useLayoutEffect(() => onSize(n.id, el.current?.offsetHeight));
+    useEffect(() => {
+      if (typeof ResizeObserver === "undefined") return;
+      // 打字时只有输入框自己重渲染，靠它发现框长高了
+      const ro = new ResizeObserver(() => onSize(n.id, el.current?.offsetHeight));
+      ro.observe(el.current);
+      return () => ro.disconnect();
+    }, []);
+
     const top = n.kind === "top";
     const action = isAction(n);
     const role = roleOf(n);
@@ -1079,12 +1374,17 @@ export function onload(api) {
     return h(
       "div",
       {
+        ref: el,
         className: cls,
-        style: { left: pos.x - NODE_W / 2, top: pos.y, width: NODE_W, height: BOX_H },
-        onPointerDown: (e) => e.stopPropagation(),
+        style: { left: pos.x - pos.w / 2, top: pos.y, width: pos.w, minHeight: n.h ?? BOX_H },
+        onPointerDown: (e) => {
+          e.stopPropagation();
+          if (e.button !== 0 || e.target.closest("textarea, button, select, .ft-tools")) return;
+          onMoveStart(e, n.id);
+        },
         onClick: (e) => {
           e.stopPropagation();
-          onSelect(n.id);
+          if (!dragged.current) onSelect(n.id);
         },
         onDoubleClick: (e) => {
           e.stopPropagation();
@@ -1113,6 +1413,7 @@ export function onload(api) {
           : status !== "open" &&
               !rootCause &&
               h("span", { className: `ft-node-st ft-st-${status}` }, STATUS_LABELS[status]),
+        !action && isLeaf(n) && n.kind === "undeveloped" && h("span", { className: "ft-node-later" }, KIND_LABELS.undeveloped),
         action
           ? n.due &&
               h(
@@ -1127,6 +1428,7 @@ export function onload(api) {
             value: n.label,
             className: "ft-node-edit",
             autoFocus: true,
+            grow: true,
             placeholder: action ? "要做什么？" : top ? "不希望发生的那件事" : "这个事件是什么？",
             onCommit: (label) => ops.update(n.id, { label }),
             rows: 2,
@@ -1137,17 +1439,31 @@ export function onload(api) {
             n.label || (action ? "双击写下要做什么…" : top ? "写下顶事件…" : "双击写下这个事件…"),
           ),
       editing && h(EditCloser, { onDone: () => setEditing(null) }),
+      h("span", {
+        className: "ft-resize",
+        title: "拖动放大缩小 · 双击恢复默认大小",
+        onPointerDown: (e) => {
+          e.stopPropagation();
+          e.preventDefault();
+          if (e.button === 0) onResizeStart(e, n.id);
+        },
+        onDoubleClick: (e) => {
+          e.stopPropagation();
+          ops.update(n.id, { w: undefined, h: undefined });
+        },
+      }),
       selected &&
         !editing &&
         h(
           "div",
-          { className: "ft-tools", onClick: (e) => e.stopPropagation() },
+          { className: "ft-tools", onClick: (e) => e.stopPropagation(), onDoubleClick: (e) => e.stopPropagation() },
           rootCause &&
             h(
               "button",
               { className: "ft-tool-resolve", title: "看一眼根因、排查过程和对策，确认后关闭事项", onClick: () => ops.resolve() },
               tree.confirmation ? "解决方案…" : "确认解决方案…",
             ),
+          !action && h("button", { title: "在它上面加一层事件（⇧Tab）", onClick: () => ops.addParent(n.id) }, "＋ 上层事件"),
           !action && h("button", { title: "往下拆一层：下一个要排查的事件（Tab）", onClick: () => ops.addChild(n.id) }, "＋ 子事件"),
           !top && h("button", { title: action ? "再加一条对策（↵）" : "加一个并列的事件（↵）", onClick: () => ops.addSibling(n.id) }, "＋ 同级"),
           !action &&
@@ -1164,6 +1480,12 @@ export function onload(api) {
               title: "挑一条事项，作为这个事件的子事件",
               onPick: (it) => ops.addChild(n.id, { label: it.title, itemRef: itemRef(it), at: it.day }),
             }),
+          canRemoveLayer(tree, n.id) &&
+            h(
+              "button",
+              { className: "ft-danger", title: "只删这一个，它下面的事件接到上一层", onClick: () => ops.removeLayer(n.id) },
+              "只删本层",
+            ),
           !top && h("button", { className: "ft-danger", title: "删掉这个事件和它下面的整枝（⌫）", onClick: () => ops.remove(n.id) }, "删除"),
         ),
     );
@@ -1288,17 +1610,16 @@ export function onload(api) {
                   n.due && h("button", { className: "ft-x", title: "清除截止日期", onClick: () => ops.update(n.id, { due: null }) }, "×"),
                 ),
               ),
-            !isLeaf(n) &&
-              causeKids(tree, n).length > 0 &&
+            causeKids(tree, n).length > 1 &&
               h(
                 Prop,
-                { label: "门" },
+                { label: "下层原因" },
                 h(Seg, {
                   value: n.gate,
                   onChange: (gate) => ops.update(n.id, { gate }),
                   options: [
-                    { value: "or", label: "或门", title: "任一输入发生，就导致上层" },
-                    { value: "and", label: "与门", title: "所有输入同时发生，才导致上层" },
+                    { value: "or", label: GATE_LABELS.or, title: "下面任何一个原因出现，这件事就会发生" },
+                    { value: "and", label: GATE_LABELS.and, title: "下面的原因全部同时出现，这件事才会发生" },
                   ],
                 }),
               ),
@@ -1310,8 +1631,8 @@ export function onload(api) {
                   value: n.kind,
                   onChange: (kind) => ops.update(n.id, { kind }),
                   options: [
-                    { value: "basic", label: "○ 基本", title: "拆到底了，可以直接验证" },
-                    { value: "undeveloped", label: "◇ 未展开", title: "暂时不往下拆：信息不够，或不值得拆" },
+                    { value: "basic", label: "拆到底了", title: "可以直接验证" },
+                    { value: "undeveloped", label: KIND_LABELS.undeveloped, title: "暂时不往下拆：信息不够，或不值得拆" },
                   ],
                 }),
               ),
@@ -1422,8 +1743,8 @@ export function onload(api) {
             null,
             h(
               "div",
-              { className: "ft-sub", title: "能单独导致顶事件的最小原因组合，阶数越低越该先查" },
-              "最小割集",
+              { className: "ft-sub", title: "每一行凑齐了，顶事件就会发生；项数越少越该先查" },
+              "可能的原因组合",
               h("span", { className: "ft-sub-n" }, cuts.truncated ? `前 ${cuts.sets.length}` : cuts.sets.length),
             ),
             h(
@@ -1439,7 +1760,7 @@ export function onload(api) {
                     onPointerEnter: () => setHighlight(set),
                     onClick: () => onSelect(set[0]),
                   },
-                  h("span", { className: "ft-cut-order" }, `${set.length}阶`),
+                  h("span", { className: "ft-cut-order" }, set.length === 1 ? "单独" : `${set.length} 项`),
                   h(
                     "span",
                     { className: "ft-cut-body" },
@@ -1457,16 +1778,6 @@ export function onload(api) {
               }),
             ),
           ),
-      ),
-
-      h(
-        "section",
-        { className: "ft-sec ft-legend" },
-        h(Legend, { kind: "gate-or", name: "或门", text: "任一输入发生，就导致上层" }),
-        h(Legend, { kind: "gate-and", name: "与门", text: "所有输入同时发生，才导致上层" }),
-        h(Legend, { kind: "basic", name: "基本事件", text: "拆到底了，可以直接验证" }),
-        h(Legend, { kind: "undeveloped", name: "未展开事件", text: "暂不往下拆：信息不够或不值得" }),
-        h(Legend, { kind: "action", name: "对策", text: "处理措施，不参与推导" }),
       ),
     );
   }
@@ -1507,16 +1818,8 @@ export function onload(api) {
   }
 
   function KindChip({ n }) {
-    if (isAction(n)) {
-      return h("span", { className: "ft-kind ft-kind-action" }, h(Glyph, { kind: "action", size: 14 }), ROLE_LABELS.action);
-    }
-    const k = kindOf(n);
-    return h(
-      "span",
-      { className: `ft-kind ft-kind-${k}` },
-      h(Glyph, { kind: k === "basic" ? "basic" : k === "undeveloped" ? "undeveloped" : `gate-${n.gate}`, size: 14 }),
-      KIND_LABELS[k],
-    );
+    const k = isAction(n) ? "action" : kindOf(n);
+    return h("span", { className: `ft-kind ft-kind-${k}` }, isAction(n) ? ROLE_LABELS.action : KIND_LABELS[k]);
   }
 
   function Prop({ label, top, children }) {
@@ -1545,42 +1848,6 @@ export function onload(api) {
       items.map((it) =>
         h("option", { key: it.key, value: it.key }, `[${it.kindLabel}] ${it.title}${it.closed ? "（已关闭）" : ""}`),
       ),
-    );
-  }
-
-  /** 门 / 事件的小符号，和画布上同一套路径 */
-  function Glyph({ kind, size = 24 }) {
-    const path =
-      kind === "gate-or"
-        ? symbolPath("intermediate", "or", 13, 1)
-        : kind === "gate-and"
-          ? symbolPath("intermediate", "and", 13, 1)
-          : kind === "undeveloped"
-            ? symbolPath("undeveloped", null, 13, 1)
-            : null;
-    if (kind === "action") {
-      return h(
-        "svg",
-        { width: size, height: size, viewBox: "0 0 26 24", "aria-hidden": true, className: "ft-glyph ft-glyph-act" },
-        h("rect", { x: 3, y: 5, width: 20, height: 14, rx: 5, fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeDasharray: "3 2" }),
-      );
-    }
-    return h(
-      "svg",
-      { width: size, height: size, viewBox: "0 0 26 24", "aria-hidden": true, className: "ft-glyph" },
-      path
-        ? h("path", { d: path, fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinejoin: "round" })
-        : h("circle", { cx: 13, cy: 12, r: 10, fill: "none", stroke: "currentColor", strokeWidth: 1.5 }),
-    );
-  }
-
-  function Legend({ kind, name, text }) {
-    return h(
-      "div",
-      { className: "ft-legend-row" },
-      h(Glyph, { kind, size: 20 }),
-      h("b", null, name),
-      h("span", null, text),
     );
   }
 
@@ -1732,7 +1999,7 @@ export function onload(api) {
             h("input", { type: "checkbox", checked: closeIt, disabled: !canClose, onChange: (e) => setCloseIt(e.target.checked) }),
             canClose
               ? h(React.Fragment, null, topItem.closed ? "更新事项「" : "关闭事项「", h("b", null, topItem.title), topItem.closed ? "」的结论" : "」，标为已完成")
-              : "顶事件没有关联事项，只在故障树里记为已确认",
+              : "这棵树没有关联事项，只在故障树里记为已确认",
           ),
           hasFeishu &&
             h(
@@ -1827,7 +2094,9 @@ export function onload(api) {
         if (!t) return;
         const r = fn(t);
         if (!r.id) return;
-        mutateTree(id, () => r.tree);
+        // 手动摆过位置的树：新框落位后就钉住，之后不会因为别的改动挪窝
+        const next = isManual(r.tree) ? placeNodes(r.tree, layoutTree(r.tree, measured[id]).pos) : r.tree;
+        mutateTree(id, () => next);
         setSelected(r.id);
         if (!r.tree.nodes[r.id].label) setEditing(r.id);
       };
@@ -1835,6 +2104,17 @@ export function onload(api) {
         addChild: (nid, init) => addWith((t) => addChild(t, nid, { at: localDay(), ...init })),
         addSibling: (nid, init) => addWith((t) => addSibling(t, nid, { at: localDay(), ...init })),
         addAction: (nid) => addWith((t) => addChild(t, nid, { at: localDay(), role: "action" })),
+        addParent: (nid) => addWith((t) => addParent(t, nid, { at: localDay() })),
+        removeLayer: (nid) => {
+          const t = current();
+          if (!t || !canRemoveLayer(t, nid)) return;
+          const next = parentOf(t, nid)?.id ?? causeKids(t, t.nodes[nid])[0];
+          mutateTree(id, (x) => removeLayer(x, nid));
+          setSelected(next);
+          canvasFocus();
+        },
+        /** 拖动、改大小、自动排列：一次手势一步撤销 */
+        apply: (fn) => mutateTree(id, fn),
         update: (nid, patch) => mutateTree(id, (t) => updateNode(t, nid, patch)),
         resolve: () => setResolving(true),
         withdraw: () => setAsk({ kind: "withdraw" }),
@@ -2056,7 +2336,7 @@ export function onload(api) {
             null,
             "在「事项」页对一条问题或阻碍点 ⋯ →「建故障树分析」，它就成为顶事件。",
             h("br"),
-            "然后用或门、与门一层层拆到基本事件，逐个确认或排除。",
+            "然后一层层往下问原因，逐个确认或排除。",
           ),
           h("button", { className: "ft-btn ft-primary", onClick: () => createTree("", null) }, "直接新建一棵"),
         ),
@@ -2065,7 +2345,8 @@ export function onload(api) {
 
     const usedRefs = new Set(Object.values(tree.nodes).map((x) => x.itemRef).filter(Boolean));
     const candidates = items.filter((it) => !usedRefs.has(itemRef(it)));
-    const topRef = tree.nodes[tree.root].itemRef;
+    const source = sourceNode(tree);
+    const topRef = source.itemRef;
     const topItem = topRef ? items.find((it) => itemRef(it) === topRef) : null;
 
     return h(
@@ -2076,7 +2357,7 @@ export function onload(api) {
         h(
           "div",
           { className: "ft-source" },
-          "顶事件来自事项 ",
+          source.id === tree.root ? "顶事件来自事项 " : "这棵树从事项建起 ",
           h("b", null, topItem.kindLabel),
           ` · ${topItem.day}`,
           topItem.taskName ? ` · 任务：${topItem.taskName}` : "",
@@ -2087,6 +2368,7 @@ export function onload(api) {
         "div",
         { className: "ft-body" },
         h(Canvas, {
+          key: tree.id,
           tree,
           selected,
           onSelect: (id) => {
@@ -2236,16 +2518,15 @@ export function onload(api) {
   }
 
   function EmptyArt() {
-    // 顶事件 → 或门 → 两个基本事件
+    // 顶事件 → 两个原因
+    const rect = (x, y, w, extra) => h("rect", { x, y, width: w, height: 20, rx: 4, fill: "none", stroke: "currentColor", ...extra });
     return h(
       "svg",
       { width: 120, height: 92, viewBox: "0 0 120 92", className: "ft-empty-art", "aria-hidden": true },
-      h("rect", { x: 30, y: 2, width: 60, height: 20, rx: 4, fill: "none", stroke: "currentColor" }),
-      h("line", { x1: 60, y1: 22, x2: 60, y2: 28, stroke: "currentColor" }),
-      h("path", { d: symbolPath("intermediate", "or", 60, 28), fill: "none", stroke: "currentColor" }),
-      h("path", { d: "M60,46 V58 H28 V66 M60,58 H92 V66", fill: "none", stroke: "currentColor" }),
-      h("circle", { cx: 28, cy: 77, r: 10, fill: "none", stroke: "currentColor" }),
-      h("circle", { cx: 92, cy: 77, r: 10, fill: "var(--ft-hot)", stroke: "var(--ft-hot)" }),
+      rect(30, 2, 60),
+      h("path", { d: "M60,22 V46 H28 V68 M60,46 H92 V68", fill: "none", stroke: "currentColor" }),
+      rect(6, 68, 44),
+      rect(70, 68, 44, { fill: "var(--ft-hot)", stroke: "var(--ft-hot)" }),
     );
   }
 
