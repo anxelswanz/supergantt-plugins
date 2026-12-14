@@ -11,5 +11,9 @@
   "closed",
   "closedDay",
   "resolution",
-  "riskLevel"
+  "riskLevel",
+  "ownerFeishuId",
+  "taskStart",
+  "taskEnd",
+  "taskProgress"
 ]

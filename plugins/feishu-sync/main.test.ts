@@ -10,7 +10,9 @@ import {
   describeStreamLine,
   emptyQueue,
   entryKey,
+  extraOf,
   parseBaseLink,
+  planSync,
   parseWikiNodes,
   parseLark,
   parseSearchResults,
@@ -73,6 +75,54 @@ describe("队列", () => {
 
     queue.entries[0].syncs[T].error = "字段类型不对";
     expect(statusOf(queue.entries[0], T)).toBe("failed");
+  });
+
+  it("负责人、负责人的飞书对照、任务排期/进度变了，都算「有变更」", () => {
+    const tasks = new Map([[5, { id: 5, startDay: 100, endDay: 110, progress: 0.3 }]]);
+    const ctx = (over = {}) => ({ tasks, people: { 2: { openId: "ou_a", name: "张三" } }, ...over });
+    const it0 = item({ taskId: 5, personId: 2, personName: "张三" });
+    let q = addEntry(emptyQueue(), it0, project, "t", ctx());
+    expect(q.entries[0].item).toMatchObject({ ownerFeishuId: "ou_a", taskStart: 100, taskEnd: 110, taskProgress: 30 });
+    q.entries[0].syncs[T] = { recordId: "rec1", snapshot: { ...q.entries[0].item }, error: null };
+    expect(statusOf(q.entries[0], T)).toBe("synced");
+
+    const changed = (items: unknown[], c = ctx()) => {
+      const r = refreshSnapshots(q, items as never, 7, c);
+      return statusOf(r.queue.entries[0], T);
+    };
+    expect(changed([it0])).toBe("synced");
+    // 换负责人
+    expect(changed([item({ taskId: 5, personId: 3, personName: "李四" })])).toBe("changed");
+    // 人员对照改了
+    expect(changed([it0], ctx({ people: { 2: { openId: "ou_b" } } }))).toBe("changed");
+    // 任务进度 / 工期变了
+    expect(changed([it0], ctx({ tasks: new Map([[5, { id: 5, startDay: 100, endDay: 110, progress: 0.6 }]]) }))).toBe("changed");
+    expect(changed([it0], ctx({ tasks: new Map([[5, { id: 5, startDay: 100, endDay: 120, progress: 0.3 }]]) }))).toBe("changed");
+    // 没任务 / 没负责人：这几项是 null，不炸
+    expect(extraOf(item(), undefined)).toEqual({ ownerFeishuId: null, taskStart: null, taskEnd: null, taskProgress: null });
+  });
+
+  it("解决方案更新：事项本身没变也算「有变更」，撤回不算；一键同步只挑要同步的", () => {
+    let q = addEntry(emptyQueue(), item({ closed: true, closedDay: "2026-10-08" }), project, "t");
+    q = addEntry(q, item({ key: "note:2", noteId: 2, title: "别的" }), project, "t");
+    q = addEntry(q, item({ key: "note:3", noteId: 3, title: "还没同步" }), project, "t");
+    const [a, b, c] = q.entries;
+    a.analysis = { source: "fault-tree", updatedAt: "d1" };
+    a.syncs[T] = { recordId: "rec1", snapshot: { ...a.item }, analysisAt: "d1", error: null };
+    b.syncs[T] = { recordId: "rec2", snapshot: { ...b.item }, error: null };
+    expect(statusOf(a, T)).toBe("synced");
+
+    expect(planSync(q, T)).toEqual({ keys: ["note:3"], skipped: 2 });
+
+    a.analysis = { source: "fault-tree", updatedAt: "d2" };
+    expect(statusOf(a, T)).toBe("changed");
+    expect(planSync(q, T).keys).toEqual(["note:1", "note:3"]);
+
+    delete a.analysis;
+    expect(statusOf(a, T)).toBe("synced");
+
+    c.missing = true;
+    expect(planSync(q, T).keys).toEqual([]);
   });
 
   it("刷新快照：没变就原样返回；找不到标 missing 不删；别的项目不碰", () => {

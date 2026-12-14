@@ -30,7 +30,7 @@ gantt feishu queue --target <target> --keys note:3,risk:7 --json   # 指定几�
 ```
 
 输出里：`items[]` 是要写的事项，`rules.global` / `rules.table` 是用户补充的规则，`today` 是今天。
-每条的 `recordId` 有值 = 之前写过 → **更新**那一条，不要新建。`deleted: true` 的跳过（源事项已删除），除非用户明确要求。
+每条的 `recordId` 有值 = 之前写过 → **更新**那一条，不要新建。`status` 为 `changed` 表示事项改过或 `analysis`（根因/解决方案）更新过：把最新内容重写进对应的列。`deleted: true` 的跳过（源事项已删除），除非用户明确要求。
 
 ## 3. 读表结构
 

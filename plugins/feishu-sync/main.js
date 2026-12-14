@@ -13,6 +13,8 @@ export const CONFIG_FILE = "config.json";
 export const SNAPSHOT_FIELDS = [
   "title", "kind", "kindLabel", "priority", "personId", "personName", "taskId", "taskName", "day",
   "closed", "closedDay", "resolution", "riskLevel",
+  // 不在事项上、同步时要写进飞书的：负责人对应的飞书用户、关联任务的排期和进度
+  "ownerFeishuId", "taskStart", "taskEnd", "taskProgress",
 ];
 
 export const targetKey = (t) => `${t.baseToken}:${t.tableId}`;
@@ -40,10 +42,26 @@ export function parseQueue(text) {
   return emptyQueue();
 }
 
+/**
+ * 事项本身没有、但会写进飞书的信息：负责人在「人员对照」里对应的飞书用户，
+ * 关联任务的起止日和进度。ctx = { tasks: Map<id, TaskView>, people: config.people }。
+ * 这些变了也要同步，所以和事项字段一起进快照。
+ */
+export function extraOf(item, ctx) {
+  const task = item.taskId != null ? ctx?.tasks?.get(item.taskId) : null;
+  return {
+    ownerFeishuId: (item.personId != null ? ctx?.people?.[item.personId]?.openId : null) ?? null,
+    taskStart: task ? task.startDay : null,
+    taskEnd: task ? task.endDay : null,
+    taskProgress: task ? Math.round((task.progress ?? 0) * 100) : null,
+  };
+}
+
 /** 快照：比较字段 + 识别字段 */
-export function pickSnapshot(item) {
+export function pickSnapshot(item, ctx) {
   const out = { key: item.key, source: item.source, noteId: item.noteId ?? null };
-  for (const f of SNAPSHOT_FIELDS) out[f] = item[f] ?? null;
+  const extra = extraOf(item, ctx);
+  for (const f of SNAPSHOT_FIELDS) out[f] = item[f] ?? extra[f] ?? null;
   return out;
 }
 
@@ -57,14 +75,39 @@ export function statusOf(entry, tkey) {
   if (!sync) return "pending";
   if (sync.error != null) return "failed";
   if (!sync.recordId) return "pending";
-  return sameSnapshot(entry.item, sync.snapshot) ? "synced" : "changed";
+  return sameSnapshot(entry.item, sync.snapshot) && !analysisUpdated(entry, sync) ? "synced" : "changed";
+}
+
+/**
+ * 故障树的解决方案（analysis）在上次同步之后又更新过。和 feishu.rs 的 analysis_updated 一致：
+ * 事项先关闭、之后才补解决方案时，事项快照没变，只靠快照就会一直显示「已同步」。
+ * 撤回（analysis 被拿掉）不算变更。
+ */
+export function analysisUpdated(entry, sync) {
+  if (!entry.analysis) return false;
+  return (entry.analysis.updatedAt ?? "") !== (sync?.analysisAt ?? "");
+}
+
+/**
+ * 「一键同步」要处理哪些：没同步过的、失败的、同步后改过的（含解决方案更新）。
+ * 已同步且没变化的跳过；源事项已删除的跳过。返回 { keys, skipped }
+ */
+export function planSync(queue, tkey) {
+  const keys = [];
+  let skipped = 0;
+  for (const e of queue.entries) {
+    if (e.missing) continue;
+    if (statusOf(e, tkey) === "synced") skipped += 1;
+    else keys.push(e.key);
+  }
+  return { keys, skipped };
 }
 
 export function findEntry(queue, key) {
   return queue.entries.find((e) => e.key === key) ?? null;
 }
 
-export function addEntry(queue, item, project, now) {
+export function addEntry(queue, item, project, now, ctx) {
   const key = entryKey(item);
   if (findEntry(queue, key)) return queue;
   return {
@@ -77,7 +120,7 @@ export function addEntry(queue, item, project, now) {
         projectName: project?.name ?? null,
         addedAt: now,
         missing: false,
-        item: pickSnapshot(item),
+        item: pickSnapshot(item, ctx),
         syncs: {},
       },
     ],
@@ -100,6 +143,40 @@ export function setAnalysis(queue, key, analysis) {
   };
 }
 
+/* ---------------- 等分拣的 ---------------- */
+
+/**
+ * 「记一条」时开了「加入飞书队列」、但还没分拣的事项先记在 waiting 里，
+ * 分拣之后（有了类型）自动转进队列。没类型的事项进不了飞书：分类列靠它
+ */
+export const waitingOf = (queue) => (Array.isArray(queue.waiting) ? queue.waiting : []);
+export const isWaiting = (queue, key) => waitingOf(queue).some((w) => w.key === key);
+
+export function addWaiting(queue, item, project, now) {
+  const key = entryKey(item);
+  if (isWaiting(queue, key) || findEntry(queue, key)) return queue;
+  return { ...queue, waiting: [...waitingOf(queue), { key, projectId: project?.id ?? null, addedAt: now }] };
+}
+
+export function removeWaiting(queue, key) {
+  if (!isWaiting(queue, key)) return queue;
+  return { ...queue, waiting: waitingOf(queue).filter((w) => w.key !== key) };
+}
+
+/** 已经分拣了的：从 waiting 挪进队列。只看当前项目（别项目的事项不在内存里） */
+export function promoteWaiting(queue, items, project, now, ctx) {
+  if (!project) return queue;
+  const byKey = new Map(items.map((it) => [entryKey(it), it]));
+  let q = queue;
+  for (const w of waitingOf(queue)) {
+    if (w.projectId !== project.id) continue;
+    const it = byKey.get(w.key);
+    if (!it || it.kind == null) continue;
+    q = addEntry(removeWaiting(q, w.key), it, project, now, ctx);
+  }
+  return q;
+}
+
 /** 只动本地，飞书上的记录不碰 */
 export function removeEntry(queue, key) {
   return { ...queue, entries: queue.entries.filter((e) => e.key !== key) };
@@ -109,7 +186,7 @@ export function removeEntry(queue, key) {
  * 只碰当前项目的 —— 别项目的事项不在内存里，找不到不等于删了。
  * 找不到的标 missing 而不删：可能会撤销，且飞书上记录还在。
  */
-export function refreshSnapshots(queue, items, projectId) {
+export function refreshSnapshots(queue, items, projectId, ctx) {
   const byKey = new Map(items.map((it) => [entryKey(it), it]));
   let changed = false;
   const entries = queue.entries.map((e) => {
@@ -120,7 +197,7 @@ export function refreshSnapshots(queue, items, projectId) {
       changed = true;
       return { ...e, missing: true };
     }
-    const snap = pickSnapshot(it);
+    const snap = pickSnapshot(it, ctx);
     if (!e.missing && sameSnapshot(e.item, snap) && e.item.key === snap.key) return e;
     changed = true;
     return { ...e, missing: false, item: snap };
@@ -307,6 +384,8 @@ export function buildSyncPrompt({ target, keys }) {
       ? `- 表名：${[target.baseName, target.tableName].filter(Boolean).join(" / ")}`
       : null,
     `- 本次只处理这些 key：${keys.join(",")}`,
+    "- 先 `gantt feishu queue --keys <这些 key> --json` 看每条的 `status` 和 `recordId`：`recordId` 有值就是更新那一条（绝不新建），没有才新建。",
+    "- `status` 是 changed 的（事项改过，或 `analysis` 里的解决方案/根因更新过）：把最新的结论、根因、解决方案、排查步骤重新写进对应的列。",
     "- 带 `analysis` 的事项（故障树的根因分析）按 fill-rules.md「根因分析」一节，对照表格字段拆开填写。",
     "- 这是后台无人值守运行：不要向用户提问。某一条处理不了，就用 `gantt feishu mark-failed` 记下原因，然后继续下一条。",
     "- 写入只能用 `gantt feishu write`（它自己决定新建还是更新）。不要删除任何记录、表或字段。",
@@ -427,6 +506,7 @@ export function onload(api) {
         await api.storage.write(CONFIG_FILE, JSON.stringify(next, null, 2));
         state.config = next;
         notify();
+        scheduleRefresh(); // 人员对照改了，负责人对应的飞书用户也变了
       })
       .catch((e) => api.log("写配置失败", e));
     return chain;
@@ -438,6 +518,12 @@ export function onload(api) {
     notify();
   };
 
+  /** 快照里「事项之外」的那几项要读的上下文：任务排期进度、人员对照 */
+  const snapCtx = () => ({
+    tasks: new Map((api.data.tasks?.list?.() ?? []).map((t) => [t.id, t])),
+    people: state.config.people,
+  });
+
   /** 事项改了刷新快照，「有变更」由此而来 */
   let refreshTimer = null;
   const scheduleRefresh = () => {
@@ -446,11 +532,18 @@ export function onload(api) {
       const project = api.data.project();
       if (!project) return;
       const items = api.data.items.list();
-      const { changed } = refreshSnapshots(state.queue, items, project.id);
-      if (changed) void mutateQueue((q) => refreshSnapshots(q, items, project.id).queue);
+      const now = new Date().toISOString();
+      const ctx = snapCtx();
+      const { changed } = refreshSnapshots(state.queue, items, project.id, ctx);
+      const promoted = promoteWaiting(state.queue, items, project, now, ctx) !== state.queue;
+      if (changed || promoted) {
+        void mutateQueue((q) => refreshSnapshots(promoteWaiting(q, items, project, now, ctx), items, project.id, ctx).queue);
+      }
     }, 400);
   };
   api.data.items.subscribe(scheduleRefresh);
+  // 任务的起止日 / 进度也在快照里
+  api.data.tasks?.subscribe?.(scheduleRefresh);
   void reloadFromDisk().then(scheduleRefresh);
 
   /* ---------------- 事项页：分拣菜单 + 徽标 ---------------- */
@@ -459,14 +552,19 @@ export function onload(api) {
     id: "feishu-sync.toggle",
     hint: "同步队列里的事项可以在「飞书」页写入多维表格",
     label: (item) => {
-      if (item.kind == null) return null;
-      return findEntry(state.queue, entryKey(item)) ? "移出飞书同步" : "加入飞书同步";
+      const key = entryKey(item);
+      if (item.kind == null) return isWaiting(state.queue, key) ? "取消加入飞书" : null;
+      return findEntry(state.queue, key) ? "移出飞书同步" : "加入飞书同步";
     },
     run: (item) => {
       const key = entryKey(item);
       const project = api.data.project();
       return mutateQueue((q) =>
-        findEntry(q, key) ? removeEntry(q, key) : addEntry(q, item, project, new Date().toISOString()),
+        isWaiting(q, key)
+          ? removeWaiting(q, key)
+          : findEntry(q, key)
+            ? removeEntry(q, key)
+            : addEntry(q, item, project, new Date().toISOString(), snapCtx()),
       );
     },
   });
@@ -474,6 +572,9 @@ export function onload(api) {
   api.itemBadges.register({
     id: "feishu-sync.badge",
     render: (item) => {
+      if (isWaiting(state.queue, entryKey(item))) {
+        return { text: "飞书·待分拣", title: "分拣之后自动加入飞书同步队列", color: STATUS.pending.color };
+      }
       const e = findEntry(state.queue, entryKey(item));
       if (!e) return null;
       const t = state.config.target;
@@ -934,6 +1035,20 @@ export function onload(api) {
     };
   }
 
+  /* ---------------- 「记一条」里的开关 ---------------- */
+
+  // 宿主 1.5 起才有这个扩展点；老宿主上不注册，别的功能照常
+  api.composer?.register({
+    id: "feishu-sync.queue",
+    label: "加入飞书队列",
+    hint: "存下后加入飞书同步队列（不会马上同步）。还没分拣的，分拣之后自动加入",
+    onSaved: (item) => {
+      const project = api.data.project();
+      const now = new Date().toISOString();
+      return mutateQueue((q) => (item.kind == null ? addWaiting(q, item, project, now) : addEntry(q, item, project, now, snapCtx())));
+    },
+  });
+
   /* ---------------- 给别的插件调用 ---------------- */
 
   /**
@@ -958,7 +1073,7 @@ export function onload(api) {
       await mutateQueue((q) =>
         setAnalysis(
           // 已在队列里时 addEntry 不动它，所以再刷一遍快照：同步要用的是刚关闭、刚写了结论的那一版
-          refreshSnapshots(addEntry(q, item, project, new Date().toISOString()), items, project.id).queue,
+          refreshSnapshots(addEntry(q, item, project, new Date().toISOString(), snapCtx()), items, project.id, snapCtx()).queue,
           ek,
           analysis && { ...analysis, updatedAt: new Date().toISOString() },
         ),
@@ -1011,12 +1126,21 @@ export function onload(api) {
     const selectable = entries.filter((e) => !e.missing);
     const selectNeeded = () =>
       setSelected(new Set(selectable.filter((e) => !tkey || statusOf(e, tkey) !== "synced").map((e) => e.key)));
+    // 一键同步：只动没同步过 / 失败 / 同步后改过（含解决方案更新）的，已同步没变化的不碰
+    const plan = tkey ? planSync(state.queue, tkey) : { keys: [], skipped: 0 };
+    const syncAll = () => {
+      setSelected(new Set(plan.keys));
+      onSync(plan.keys);
+    };
 
     if (entries.length === 0) {
+      const waiting = waitingOf(state.queue).length;
       return h(
         "div",
         { className: "fs-empty" },
-        "队列是空的。到「事项」页，点一条已分拣事项右侧的类型按钮，在菜单里选「加入飞书同步」。",
+        "队列是空的。到「事项」页，点一条已分拣事项右侧的类型按钮，在菜单里选「加入飞书同步」；",
+        "或者在「记一条」里打开「加入飞书队列」。",
+        waiting > 0 && h("div", null, `另有 ${waiting} 条等分拣，分拣后自动加进来。`),
       );
     }
 
@@ -1028,7 +1152,26 @@ export function onload(api) {
         { className: "fs-row fs-toolbar" },
         h(Btn, { small: true, onClick: selectNeeded, disabled: running }, "选中待同步"),
         h(Btn, { small: true, onClick: () => setSelected(new Set()), disabled: running }, "清空选择"),
+        h(
+          Btn,
+          {
+            small: true,
+            "data-testid": "fs-sync-all",
+            disabled: running || !target || plan.keys.length === 0,
+            title: !target
+              ? "先在上面选目标表"
+              : `一键同步：${plan.keys.length} 条（没同步过、失败、或改过/解决方案更新过的）；已同步且没变化的 ${plan.skipped} 条跳过`,
+            onClick: syncAll,
+          },
+          plan.keys.length > 0 ? `一键同步（${plan.keys.length}）` : "一键同步",
+        ),
         h("span", { className: "fs-dim" }, `共 ${entries.length} 条，已选 ${selected.size} 条`),
+        waitingOf(state.queue).length > 0 &&
+          h(
+            "span",
+            { className: "fs-dim", title: "「记一条」时开了加入飞书、还没分拣的；分拣后自动加进来" },
+            ` · 另有 ${waitingOf(state.queue).length} 条等分拣`,
+          ),
         h("span", { className: "fs-grow" }),
         h(
           Btn,

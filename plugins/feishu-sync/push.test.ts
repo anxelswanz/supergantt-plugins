@@ -1,6 +1,6 @@
 import * as React from "react";
 import { describe, expect, it } from "vitest";
-import { buildSyncPrompt, emptyQueue, addEntry, setAnalysis } from "./main.js";
+import { buildSyncPrompt, emptyQueue, addEntry, setAnalysis, addWaiting, promoteWaiting, isWaiting } from "./main.js";
 import { onload } from "./main.js";
 
 /**
@@ -57,6 +57,8 @@ function setup({ target = { baseToken: "bas", tableId: "tbl" } as object | null,
   const files = new Map<string, string>();
   if (target) files.set("config.json", JSON.stringify({ target }));
   const commands = new Map<string, { run: (...a: unknown[]) => unknown }>();
+  const composer: { id: string; onSaved: (i: unknown) => unknown }[] = [];
+  let items: unknown[] = [ITEM];
   const spawns: { program: string; stdin: string }[] = [];
   const api = {
     react: React,
@@ -65,8 +67,9 @@ function setup({ target = { baseToken: "bas", tableId: "tbl" } as object | null,
     data: {
       project: () => ({ id: 1, name: "P" }),
       people: { list: () => [] },
-      items: { list: () => [ITEM], subscribe: () => () => {} },
+      items: { list: () => items, subscribe: () => () => {} },
     },
+    composer: { register: (o: (typeof composer)[number]) => (composer.push(o), { dispose() {} }) },
     commands: {
       register: (c: { id: string; run: (...a: unknown[]) => unknown }) => {
         commands.set(c.id, c);
@@ -97,7 +100,7 @@ function setup({ target = { baseToken: "bas", tableId: "tbl" } as object | null,
     await new Promise((r) => setTimeout(r, 0));
     return commands.get("feishu-sync.push")!.run(arg);
   };
-  return { push, files, spawns };
+  return { push, files, spawns, composer, setItems: (x: unknown[]) => (items = x) };
 }
 
 describe("feishu-sync.push", () => {
@@ -136,5 +139,35 @@ describe("feishu-sync.push", () => {
   it("认不出的事项报错", async () => {
     const { push } = setup();
     await expect(push({ key: "note:99" })).rejects.toThrow(/没有/);
+  });
+});
+
+describe("等分拣", () => {
+  const RAW = { ...ITEM, key: "note:7", noteId: 7, kind: null, kindLabel: "未分拣", closed: false };
+  const P = { id: 1, name: "P" };
+
+  it("没类型的先进 waiting；分拣后挪进队列，别的项目的不动", () => {
+    let q = addWaiting(emptyQueue(), RAW, P, "t");
+    expect(isWaiting(q, "note:7")).toBe(true);
+    expect(q.entries).toHaveLength(0);
+    // 还没分拣：不动
+    expect(promoteWaiting(q, [RAW], P, "t2")).toBe(q);
+    // 另一个项目打开着：不动
+    expect(promoteWaiting(q, [{ ...RAW, kind: "issue" }], { id: 2, name: "Q" }, "t2")).toBe(q);
+    q = promoteWaiting(q, [{ ...RAW, kind: "issue", kindLabel: "问题" }], P, "t2");
+    expect(isWaiting(q, "note:7")).toBe(false);
+    expect(q.entries[0]).toMatchObject({ key: "note:7", item: { kind: "issue" } });
+  });
+
+  it("「记一条」的开关：有类型直接进队列，没类型进 waiting，都不起同步", async () => {
+    const { composer, files, spawns } = setup();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(composer.map((c) => c.id)).toEqual(["feishu-sync.queue"]);
+    await composer[0].onSaved(ITEM);
+    await composer[0].onSaved(RAW);
+    const q = JSON.parse(files.get("queue.json")!);
+    expect(q.entries.map((e: { key: string }) => e.key)).toEqual(["note:3"]);
+    expect(q.waiting.map((w: { key: string }) => w.key)).toEqual(["note:7"]);
+    expect(spawns).toHaveLength(0);
   });
 });
