@@ -937,11 +937,32 @@ export function onload(api) {
     );
   }
 
-  /** 失焦才提交：打字过程中不写盘、不进撤销栈 */
+  /**
+   * 失焦才提交：打字过程中不写盘、不进撤销栈。
+   *
+   * 「失焦」不可靠：点空白处、拖右下角放大框、点别的框，都会让父级把编辑态收掉，输入框
+   * 直接卸载 —— React 卸载一个还有焦点的元素不会触发 onBlur，没提交的字就丢了。
+   * 所以卸载时也要补一次提交。提交、取消、卸载读的都是 live（最新值），不读渲染时的闭包。
+   */
   function DraftText({ value, onCommit, placeholder, rows = 2, className = "ft-input", autoFocus, grow }) {
     const [draft, setDraft] = useState(value);
     const ref = useRef(null);
-    useEffect(() => setDraft(value), [value]);
+    /** draft：输入框里现在的字；value：已经提交（或外面给的）那份；onCommit：最新的提交函数 */
+    const live = useRef({ draft: value, value, onCommit });
+    live.current.onCommit = onCommit;
+    useEffect(() => {
+      live.current.value = value;
+      live.current.draft = value;
+      setDraft(value);
+    }, [value]);
+    /** 有没提交的字就提交。提交过就把 value 记成它，免得失焦 + 卸载提交两次、多出一步撤销 */
+    const flush = () => {
+      const l = live.current;
+      if (l.draft === l.value) return;
+      l.value = l.draft;
+      l.onCommit(l.draft);
+    };
+    useEffect(() => flush, []);
     // grow：高度跟着字走
     useLayoutEffect(() => {
       const el = ref.current;
@@ -957,8 +978,11 @@ export function onload(api) {
       placeholder,
       autoFocus,
       spellCheck: false,
-      onChange: (e) => setDraft(e.target.value),
-      onBlur: () => draft !== value && onCommit(draft),
+      onChange: (e) => {
+        live.current.draft = e.target.value;
+        setDraft(e.target.value);
+      },
+      onBlur: flush,
       onKeyDown: (e) => {
         e.stopPropagation();
         if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -966,7 +990,9 @@ export function onload(api) {
           e.currentTarget.blur();
         }
         if (e.key === "Escape") {
-          setDraft(value);
+          // 放弃这次输入：先把 live 改回去，随后的失焦 / 卸载就没有东西可提交
+          live.current.draft = live.current.value;
+          setDraft(live.current.value);
           e.currentTarget.blur();
         }
       },
@@ -1010,7 +1036,8 @@ export function onload(api) {
         if (!apply) {
           if (Math.abs(dx) + Math.abs(dy) <= 4) return;
           dragged.current = true;
-          onSelect(id);
+          // 拖的正是选中的框（比如边写边拖右下角放大）：别动选中，否则会把它的编辑态收掉
+          if (id !== selected) onSelect(id);
         }
         apply = make(dx / k, dy / k);
         const next = apply;
@@ -1546,6 +1573,7 @@ export function onload(api) {
               : h("span", { className: `ft-pill ft-st-${ev[n.id]}` }, STATUS_LABELS[ev[n.id]]),
           ),
           h(DraftText, {
+            key: n.id,
             value: n.label,
             rows: 1,
             grow: true,
@@ -1691,6 +1719,7 @@ export function onload(api) {
               Prop,
               { label: "备注", top: true },
               h(DraftText, {
+                key: n.id,
                 value: n.note,
                 rows: 2,
                 placeholder: "证据、验证方法…",

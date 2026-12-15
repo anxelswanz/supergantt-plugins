@@ -393,6 +393,72 @@ describe("画布：拖动、放大、上层事件", () => {
     expect(parseFloat(card("n2").style.width)).toBe(w0);
   });
 
+  describe("正在输入时不丢字", () => {
+    /** 双击进入编辑，改字但不失焦（失焦提交要等点别处，这里模拟「失焦没来得及触发」） */
+    const startTyping = async (id: string, text: string) => {
+      fireEvent.doubleClick(card(id));
+      const box = document.querySelector(".ft-node-edit") as HTMLTextAreaElement;
+      expect(box).toBeTruthy();
+      fireEvent.change(box, { target: { value: text } });
+      return box;
+    };
+    const labelOf = (files: Map<string, string>, id: string) => saved(files).nodes[id].label;
+
+    it("输入后直接拖右下角放大框：文字还在、框还在编辑，失焦后保存", async () => {
+      const { files } = await two();
+      const w0 = parseFloat(card("n2").style.width);
+      const box = await startTyping("n2", "图纸版本错了，一直没人发现");
+      await drag(card("n2").querySelector(".ft-resize")!, 120, 0);
+      expect(parseFloat(card("n2").style.width)).toBeGreaterThan(w0);
+      // 放大没有把编辑态收掉，也没把字弄丢
+      expect(document.querySelector(".ft-node-edit")).toBe(box);
+      expect(box.value).toBe("图纸版本错了，一直没人发现");
+      await act(async () => {
+        box.blur();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      await waitFor(() => expect(labelOf(files, "n2")).toBe("图纸版本错了，一直没人发现"), { timeout: 2000 });
+    });
+
+    it("输入后拖另一个框的缩放柄（会换选中），文字保留", async () => {
+      const { files } = await two();
+      await startTyping("n2", "夹具定位销松动");
+      await drag(card("n3").querySelector(".ft-resize")!, 80, 0);
+      await waitFor(() => expect(labelOf(files, "n2")).toBe("夹具定位销松动"), { timeout: 2000 });
+    });
+
+    it("输入后点画布空白处，文字保留", async () => {
+      const { files } = await two();
+      await startTyping("n2", "粘贴进来的一大段原因");
+      const canvas = screen.getByLabelText("故障树画布");
+      fireEvent.pointerDown(canvas, { button: 0, clientX: 5, clientY: 5 });
+      fireEvent.pointerUp(canvas, { clientX: 5, clientY: 5 });
+      await act(async () => new Promise((r) => setTimeout(r, 0)));
+      await waitFor(() => expect(labelOf(files, "n2")).toBe("粘贴进来的一大段原因"), { timeout: 2000 });
+    });
+
+    it("输入后点另一个框，文字保留", async () => {
+      const { files } = await two();
+      await startTyping("n2", "夹具磨损");
+      fireEvent.click(card("n3"));
+      await act(async () => new Promise((r) => setTimeout(r, 0)));
+      await waitFor(() => expect(labelOf(files, "n2")).toBe("夹具磨损"), { timeout: 2000 });
+    });
+
+    it("Esc 放弃这次输入，恢复原文字", async () => {
+      const { files } = await two();
+      const box = await startTyping("n2", "写到一半不要了");
+      fireEvent.keyDown(box, { key: "Escape" });
+      await act(async () => {
+        box.blur();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      expect(card("n2").textContent).toContain("图纸错");
+      expect(card("n2").textContent).not.toContain("写到一半不要了");
+      expect(files.get("trees.json") ? labelOf(files, "n2") : "图纸错").toBe("图纸错");
+    });
+  });
+
   it("界面上没有门的术语；连线上的「任一即可」点一下变「需同时发生」", async () => {
     await two();
     expect(document.body.textContent).not.toMatch(/或门|与门|割集/);
